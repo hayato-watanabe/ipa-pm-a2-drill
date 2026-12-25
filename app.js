@@ -151,6 +151,19 @@
     return `tag-${(rank || "c").toLowerCase()}`;
   }
 
+  const RANK_LABELS = {
+    S: "本命・最優先",
+    A: "高確率・重要",
+    B: "標準・押さえ",
+    C: "補足・単発",
+  };
+
+  function formatRankLabel(rank, withPrefix = true) {
+    const r = rank || "C";
+    const desc = RANK_LABELS[r] || "補足・単発";
+    return withPrefix ? `2027予測${r}：${desc}` : `${r}：${desc}`;
+  }
+
   function isWeakQuestion(q, threshold = 2, includeBookmarked = true, includeGuess = true) {
     const rec = state.progress.records[q.id];
     if (!rec) return false;
@@ -680,7 +693,8 @@
     $("qSubtheme").textContent = q.title;
     const rankEl = $("qRankBadge");
     rankEl.className = `rank-badge ${rankClass(q.predictionRank)}`;
-    rankEl.textContent = `2027予測 ${q.predictionRank} · ${q.predictionScore}点`;
+    rankEl.textContent = formatRankLabel(q.predictionRank, true);
+    rankEl.title = `2027年出題優先度ランク（過去10年の出題回数・周期・試験要綱の重点傾向から算出）`;
     updateBookmarkBtn(rec.bookmarked);
 
     $("qYearsList").innerHTML = (q.appearances || [])
@@ -863,7 +877,7 @@
             <span class="summary-item-title">[${escapeHtml(r.question.category)}] ${escapeHtml(r.question.title)}</span>
           </div>
           <div class="browser-row-right">
-            <span class="tag ${rankClass(r.question.predictionRank)}">予測${r.question.predictionRank}</span>
+            <span class="tag ${rankClass(r.question.predictionRank)}">${escapeHtml(formatRankLabel(r.question.predictionRank, false))}</span>
             <span class="muted-text">${r.elapsedSec}秒</span>
           </div>
         </div>
@@ -1154,7 +1168,7 @@
             <div>
               <div class="weak-meta-row">
                 <span class="tag tag-danger">ミス ${rec.wrong}回 / 解答 ${rec.attempts}回</span>
-                <span class="tag ${rankClass(q.predictionRank)}">2027予測 ${q.predictionRank} (${q.predictionScore}点)</span>
+                <span class="tag ${rankClass(q.predictionRank)}">${escapeHtml(formatRankLabel(q.predictionRank, true))}</span>
                 <span class="q-cat-chip">${escapeHtml(q.category)}</span>
                 ${rec.bookmarked ? `<span class="tag tag-warn">★ ブックマーク</span>` : ""}
                 ${rec.guessedCorrectCount > 0 ? `<span class="tag tag-warn">勘で正解 ${rec.guessedCorrectCount}回</span>` : ""}
@@ -1227,7 +1241,7 @@
     list.forEach((q, idx) => {
       const rec = getRecord(q.id);
       const years = (q.appearances || []).map((a) => a.code).join(", ");
-      lines.push(`| ${idx + 1} | ${q.category} | ${q.title} | ${years} | ${q.predictionRank} (${q.predictionScore}) | ${rec.wrong}回 | **${q.answer}** |`);
+      lines.push(`| ${idx + 1} | ${q.category} | ${q.title} | ${years} | ${formatRankLabel(q.predictionRank, false)} | ${rec.wrong}回 | **${q.answer}** |`);
     });
     lines.push("", "---", "");
 
@@ -1236,7 +1250,7 @@
       const years = (q.appearances || []).map((a) => a.code).join(", ");
       lines.push(`## ${idx + 1}. [${q.category}] ${q.title}`, "");
       lines.push(`- **出典**: ${q.citation || years}`);
-      lines.push(`- **過去出題**: ${years} | **2027年予測**: ランク **${q.predictionRank}**（${q.predictionScore}点）`);
+      lines.push(`- **過去出題**: ${years} | **2027年予測**: **${formatRankLabel(q.predictionRank, true)}**`);
       lines.push(`- **学習記録**: 解答 ${rec.attempts}回 / 正解 ${rec.correct}回 / **ミス ${rec.wrong}回**${rec.wrongChoices.length ? `（過去の誤答: ${rec.wrongChoices.join(", ")}）` : ""}`);
       lines.push(`- **IPA公式正解**: **${q.answer}**`, "");
 
@@ -1305,7 +1319,7 @@
       return `
         <div class="browser-row" data-qid="${escapeHtml(q.id)}">
           <div class="browser-row-left">
-            <span class="tag ${rankClass(q.predictionRank)}">${q.predictionRank} · ${q.predictionScore}</span>
+            <span class="tag ${rankClass(q.predictionRank)}">${escapeHtml(formatRankLabel(q.predictionRank, false))}</span>
             <span class="q-cat-chip">${escapeHtml(q.category)}</span>
             <span class="browser-row-title">${escapeHtml(q.title)}</span>
           </div>
@@ -1332,7 +1346,7 @@
     $("previewModalBody").innerHTML = `
       <div class="q-meta-tags" style="margin-bottom:10px;">
         <div class="q-years">
-          <span class="tag ${rankClass(q.predictionRank)}">2027予測 ${q.predictionRank} (${q.predictionScore}点)</span>
+          <span class="tag ${rankClass(q.predictionRank)}">${escapeHtml(formatRankLabel(q.predictionRank, true))}</span>
           <span class="year-pill">${escapeHtml(years)}</span>
           <span class="tag tag-success">正解: ${escapeHtml(q.answer)}</span>
         </div>

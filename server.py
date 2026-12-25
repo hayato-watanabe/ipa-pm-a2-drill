@@ -48,7 +48,7 @@ def build_system_prompt(question: dict, user_answer: str) -> str:
         f"- 過去出題: {refs or '不明'}\n"
         f"- 分野: {question.get('group', '')} / {question.get('category', '')}\n"
         f"- テーマ: {question.get('title', '')}\n"
-        f"- 2027年予測スコア: {question.get('predictionScore', '-')}点（ランク {question.get('predictionRank', '-')}）\n"
+        f"- 2027年出題予測ランク: {question.get('predictionRank', '-')}\n"
         f"- IPA公式正解: {question.get('answer', '')}\n"
         f"- ユーザーの解答: {user_answer or '未解答'}\n\n"
         f"【問題文（OCR抽出テキスト・一部誤認識の可能性あり）】\n{question.get('questionText', '(テキストなし)')}\n"

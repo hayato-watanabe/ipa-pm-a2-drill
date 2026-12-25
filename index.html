@@ -113,7 +113,7 @@
                 <option value="predict2027">🎯 2027年出題予測優先（おすすめ）</option>
                 <option value="review">🔁 ミス問題・要復習優先</option>
                 <option value="weak">🔥 苦手問題（複数回ミス）集中</option>
-                <option value="unanswered">✨ 未解答のみ（予測スコア順）</option>
+                <option value="unanswered">✨ 未解答のみ（2027予測優先順）</option>
                 <option value="category">📚 分野別集中</option>
                 <option value="year">📅 年度別過去問（H28〜R07）</option>
                 <option value="mock25">📝 本番シミュレーション模試（25問・40分）</option>
@@ -247,7 +247,7 @@
                 <span class="q-subtheme" id="qSubtheme">タイトル</span>
               </div>
               <div class="q-meta-right">
-                <span class="rank-badge" id="qRankBadge">2027予測 S</span>
+                <span class="rank-badge" id="qRankBadge">2027予測S：本命・最優先</span>
                 <button class="btn btn-sm btn-outline" id="btnToggleBookmark" title="苦手・ブックマーク登録">☆ 苦手登録</button>
               </div>
             </div>
@@ -431,7 +431,7 @@
               <label for="selWeakSort">並び順</label>
               <select id="selWeakSort" class="input input-sm">
                 <option value="wrongDesc">ミス回数が多い順</option>
-                <option value="predictDesc">2027年予測スコア順</option>
+                <option value="predictDesc">2027年出題予測が高い順</option>
                 <option value="recentDesc">最近ミスした順</option>
               </select>
             </div>
@@ -461,10 +461,10 @@
             <select id="selBrowserCategory" class="input input-sm"></select>
             <select id="selBrowserRank" class="input input-sm">
               <option value="all">全ランク (S〜C)</option>
-              <option value="S">Sランク（超本命）</option>
-              <option value="A">Aランク（重要）</option>
-              <option value="B">Bランク（標準）</option>
-              <option value="C">Cランク（補足）</option>
+              <option value="S">S：本命・最優先（約8%）</option>
+              <option value="A">A：高確率・重要（約19%）</option>
+              <option value="B">B：標準・押さえ（約30%）</option>
+              <option value="C">C：補足・単発（約43%）</option>
             </select>
             <select id="selBrowserStatus" class="input input-sm">
               <option value="all">全ステータス</option>
@@ -474,7 +474,7 @@
               <option value="weak">苦手（2回以上ミス）</option>
             </select>
             <select id="selBrowserSort" class="input input-sm">
-              <option value="predictDesc">2027予測スコア順</option>
+              <option value="predictDesc">2027年出題予測が高い順</option>
               <option value="yearDesc">出題年度が新しい順</option>
               <option value="countDesc">出題回数が多い順</option>
               <option value="idAsc">ID順</option>
