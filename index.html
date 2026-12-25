@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PM 午前II（科目A-2）過去問対策ツール 2027</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand" id="brandHome" role="button" tabindex="0">
+          <div class="brand-icon">PM</div>
+          <div class="brand-text">
+            <span class="brand-title">午前II（科目A-2）対策</span>
+            <span class="brand-sub" id="brandSub">2027年合格ナビ · IPA過去問 H28〜R07</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs" aria-label="メインナビゲーション">
+          <button class="nav-tab active" data-view="dashboard">ダッシュボード</button>
+          <button class="nav-tab" data-view="quiz" id="navQuizTab">演習</button>
+          <button class="nav-tab" data-view="weak">
+            苦手問題 <span class="badge-pill" id="navWeakCount">0</span>
+          </button>
+          <button class="nav-tab" data-view="browser">問題一覧</button>
+        </nav>
+
+        <div class="topbar-actions">
+          <div class="mini-progress" id="miniProgress" title="全体解答率と通算正答率">
+            <span>解答 <strong id="miniAnswered">0%</strong></span>
+            <span class="sep">·</span>
+            <span>正答 <strong id="miniAccuracy">0%</strong></span>
+          </div>
+          <button class="icon-btn" id="btnSettings" title="AI設定・JSON管理">
+            <span aria-hidden="true">⚙️</span><span class="btn-label">設定</span>
+          </button>
+          <button class="icon-btn" id="btnTheme" title="ライト / ダークモード切替" aria-label="テーマ切替">
+            <span id="themeIcon">🌙</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- Loading State -->
+      <div id="loadingBanner" class="card center-card">
+        <div class="spinner"></div>
+        <p>IPA過去問題データ（JSON）を読み込んでいます...</p>
+      </div>
+
+      <!-- ================= VIEW 1: DASHBOARD ================= -->
+      <section id="view-dashboard" class="view hidden">
+        <!-- KPI Summary Row -->
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">全体解答率（カバー率）</div>
+            <div class="kpi-value-row">
+              <span class="kpi-value" id="kpiAnsweredPct">0.0%</span>
+              <span class="kpi-sub" id="kpiAnsweredCount">0 / 217問</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill primary" id="kpiAnsweredBar" style="width:0%"></div></div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">全体正答率（合格ライン 60%）</div>
+            <div class="kpi-value-row">
+              <span class="kpi-value" id="kpiAccuracyPct">0.0%</span>
+              <span class="kpi-sub" id="kpiMasterySub">最新習得率 0.0%</span>
+            </div>
+            <div class="progress-track with-passline">
+              <div class="pass-marker" style="left:60%" title="午前II合格ライン 60%"></div>
+              <div class="progress-fill success" id="kpiAccuracyBar" style="width:0%"></div>
+            </div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">2027年 S・Aランク達成率</div>
+            <div class="kpi-value-row">
+              <span class="kpi-value" id="kpiHighPriorityPct">0.0%</span>
+              <span class="kpi-sub" id="kpiHighPriorityCount">0 / 60問</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill accent" id="kpiHighPriorityBar" style="width:0%"></div></div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">苦手問題 / 要復習キュー</div>
+            <div class="kpi-value-row">
+              <span class="kpi-value danger-text" id="kpiWeakCount">0問</span>
+              <span class="kpi-sub" id="kpiReviewQueueSub">復習待ち 0問</span>
+            </div>
+            <div class="kpi-actions">
+              <button class="btn btn-sm btn-outline" id="btnQuickWeakReview">苦手を確認 →</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Two-Column Workspace -->
+        <div class="dashboard-grid">
+          <!-- Quiz Launcher Card -->
+          <div class="card launcher-card">
+            <div class="card-header">
+              <h2>演習を開始する</h2>
+              <span class="tag tag-s">2027年予測対応</span>
+            </div>
+
+            <div class="form-group">
+              <label for="selMode">出題モード</label>
+              <select id="selMode" class="input">
+                <option value="predict2027">🎯 2027年出題予測優先（おすすめ）</option>
+                <option value="review">🔁 ミス問題・要復習優先</option>
+                <option value="weak">🔥 苦手問題（複数回ミス）集中</option>
+                <option value="unanswered">✨ 未解答のみ（予測スコア順）</option>
+                <option value="category">📚 分野別集中</option>
+                <option value="year">📅 年度別過去問（H28〜R07）</option>
+                <option value="mock25">📝 本番シミュレーション模試（25問・40分）</option>
+                <option value="random">🎲 ランダム出題</option>
+              </select>
+            </div>
+
+            <div class="form-group hidden" id="grpCategory">
+              <label for="selCategory">対象分野</label>
+              <select id="selCategory" class="input"></select>
+            </div>
+
+            <div class="form-group hidden" id="grpYear">
+              <label for="selYear">出題年度</label>
+              <select id="selYear" class="input"></select>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="selCount">出題数</label>
+                <select id="selCount" class="input">
+                  <option value="10" selected>10問（標準セット）</option>
+                  <option value="5">5問（サクッと）</option>
+                  <option value="25">25問（本番数）</option>
+                  <option value="999">該当全問</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="selTimer">時間制限</label>
+                <select id="selTimer" class="input">
+                  <option value="none">制限なし</option>
+                  <option value="session:960" selected>セット16分（本番ペース: 96秒/問）</option>
+                  <option value="session:600">セット10分（高速演習: 60秒/問）</option>
+                  <option value="session:2400">セット40分（本番25問）</option>
+                  <option value="perq:90">1問あたり 90秒</option>
+                  <option value="perq:60">1問あたり 60秒</option>
+                  <option value="custom">カスタム秒/分...</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="grpCustomTimer">
+              <div class="form-group">
+                <label for="selCustomTimerType">タイマー種別</label>
+                <select id="selCustomTimerType" class="input">
+                  <option value="session">セット全体（分）</option>
+                  <option value="perq">1問あたり（秒）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="inpCustomTimerVal">時間</label>
+                <input id="inpCustomTimerVal" type="number" min="1" max="180" value="12" class="input" />
+              </div>
+            </div>
+
+            <div class="checkbox-stack">
+              <label class="checkbox-row">
+                <input type="checkbox" id="chkMixReview" checked />
+                <span>過去のミス問題（要復習キュー）を冒頭に最大3問混ぜて再出題する</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chkExamRatio" checked />
+                <span>本番比率バランス（PM中核60%：関連分野40%）で出題する</span>
+              </label>
+            </div>
+
+            <div class="launcher-footer">
+              <button class="btn btn-primary btn-lg btn-block" id="btnStartQuiz">
+                10問演習をスタート →
+              </button>
+              <p class="hint-text">ショートカット: 解答 <code>1</code>〜<code>4</code>（または <code>a/i/u/e</code>） / 次へ <code>Enter</code></p>
+            </div>
+          </div>
+
+          <!-- Right Column: Trend + Category Breakdown -->
+          <div class="dashboard-right">
+            <div class="card">
+              <div class="card-header">
+                <h2>直近セッションの正答率推移</h2>
+                <span class="muted-text" id="sessionCountLabel">0セッション完了</span>
+              </div>
+              <div id="trendChartContainer" class="trend-container">
+                <p class="empty-hint">演習を完了すると正答率の推移グラフが表示されます。</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>分野別 進捗・正答率</h2>
+                <span class="muted-text">クリックでその分野を10問演習</span>
+              </div>
+              <div id="categoryProgressList" class="category-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 2: QUIZ ================= -->
+      <section id="view-quiz" class="view hidden">
+        <div id="quizEmptyState" class="card center-card hidden">
+          <h2>進行中の演習はありません</h2>
+          <p class="muted-text">ダッシュボードから出題モードを選んで演習を開始してください。</p>
+          <button class="btn btn-primary" id="btnGoDashboardFromEmpty">ダッシュボードへ戻る</button>
+        </div>
+
+        <div id="quizActiveContainer" class="quiz-container hidden">
+          <div class="quiz-status-bar card">
+            <div class="quiz-status-left">
+              <span class="quiz-counter" id="quizCounter">問 1 / 10</span>
+              <span class="tag" id="quizModeBadge">2027年予測優先</span>
+              <span class="tag tag-warn hidden" id="quizRetryBadge">🔁 ミス問題再出題ラウンド</span>
+            </div>
+
+            <div class="quiz-timer-area" id="quizTimerArea">
+              <span class="timer-display" id="timerDisplay">--:--</span>
+              <div class="timer-bar-track"><div class="timer-bar-fill" id="timerBarFill" style="width:100%"></div></div>
+              <button class="btn btn-sm btn-outline" id="btnPauseTimer" title="一時停止">⏸</button>
+            </div>
+
+            <div class="quiz-status-right">
+              <button class="btn btn-sm btn-ghost" id="btnQuitQuiz">終了</button>
+            </div>
+          </div>
+
+          <!-- Question Card -->
+          <div class="card question-card">
+            <div class="q-meta-top">
+              <div class="q-meta-left">
+                <span class="q-cat-chip" id="qCategoryChip">リスク・不確かさ管理</span>
+                <span class="q-subtheme" id="qSubtheme">タイトル</span>
+              </div>
+              <div class="q-meta-right">
+                <span class="rank-badge" id="qRankBadge">2027予測 S</span>
+                <button class="btn btn-sm btn-outline" id="btnToggleBookmark" title="苦手・ブックマーク登録">☆ 苦手登録</button>
+              </div>
+            </div>
+
+            <div class="q-meta-tags">
+              <div class="q-years" id="qYearsList"></div>
+              <div class="q-reasons" id="qReasonsList"></div>
+            </div>
+
+            <div class="q-citation-strip" id="qCitationStrip"></div>
+            <div class="q-history-strip hidden" id="qHistoryStrip"></div>
+
+            <div class="q-media-toolbar">
+              <span class="muted-text" id="qIdLabel">ID</span>
+              <div class="q-media-actions">
+                <button class="btn btn-xs btn-ghost" id="btnToggleInvert" title="ダークモード時の白背景切替">原本白背景</button>
+                <button class="btn btn-xs btn-ghost" id="btnToggleOcrText">抽出テキスト表示</button>
+              </div>
+            </div>
+
+            <div class="q-image-wrap" id="qImageWrap">
+              <img id="qImage" alt="IPA過去問題画像" />
+            </div>
+
+            <pre class="q-ocr-text hidden" id="qOcrText"></pre>
+
+            <!-- Confidence Selector -->
+            <div class="confidence-bar" id="confidenceBar">
+              <span class="conf-label">解答の自信度:</span>
+              <div class="conf-options" role="radiogroup" aria-label="解答の自信度">
+                <button class="conf-btn active" data-conf="high">自信あり</button>
+                <button class="conf-btn" data-conf="mid">迷った</button>
+                <button class="conf-btn" data-conf="guess">勘で解答</button>
+              </div>
+              <span class="muted-text conf-tip">※「勘」で正解すると要復習に記録されます</span>
+            </div>
+
+            <!-- 4 Choices -->
+            <div class="choices-grid" id="choicesGrid">
+              <button class="choice-btn" data-choice="ア"><span class="choice-key">ア</span><span class="choice-shortcut">1 / A</span></button>
+              <button class="choice-btn" data-choice="イ"><span class="choice-key">イ</span><span class="choice-shortcut">2 / I</span></button>
+              <button class="choice-btn" data-choice="ウ"><span class="choice-key">ウ</span><span class="choice-shortcut">3 / U</span></button>
+              <button class="choice-btn" data-choice="エ"><span class="choice-key">エ</span><span class="choice-shortcut">4 / E</span></button>
+            </div>
+          </div>
+
+          <!-- Feedback + Study Guide / AI Explanation + AI Chat -->
+          <div id="answerFeedbackPanel" class="hidden">
+            <div class="result-banner" id="resultBanner">
+              <div class="result-banner-main">
+                <span class="result-icon" id="resultIcon">⭕</span>
+                <div>
+                  <div class="result-title" id="resultTitle">正解！</div>
+                  <div class="result-sub" id="resultSub">正解は イ です</div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="btnNextQuestion">次の問題へ [Enter] →</button>
+            </div>
+
+            <div class="feedback-grid">
+              <!-- Study Guide & Cached AI Detailed Explanation & Memo -->
+              <div class="card explanation-card">
+                <div class="card-header">
+                  <h3>解答ガイド・解説</h3>
+                  <button class="btn btn-xs btn-accent" id="btnGenerateAiExplain">✨ AIで詳細解説を生成</button>
+                </div>
+
+                <div class="explanation-body" id="explanationBody"></div>
+
+                <!-- Cached / Generated AI Detailed Explanation -->
+                <div class="ai-explain-box hidden" id="aiExplainBox">
+                  <div class="ai-explain-head">
+                    <strong>✨ AI詳細解説（このブラウザに自動保存）</strong>
+                    <button class="btn btn-xs btn-ghost" id="btnRegenerateAiExplain">再生成</button>
+                  </div>
+                  <div class="explanation-body" id="aiExplainBody"></div>
+                </div>
+
+                <!-- Personal Memo -->
+                <div class="memo-section">
+                  <div class="memo-header">
+                    <label for="txtQuestionMemo">自分用メモ（苦手ノート・Markdown出力に反映）</label>
+                    <span class="memo-saved hidden" id="memoSavedBadge">保存済み ✓</span>
+                  </div>
+                  <textarea id="txtQuestionMemo" class="input memo-textarea" rows="2" placeholder="引っかかったポイントや覚え方をメモ..."></textarea>
+                </div>
+              </div>
+
+              <!-- AI Chat Box -->
+              <div class="card ai-chat-card" id="aiChatCard">
+                <div class="card-header">
+                  <h3>🤖 AI講師に質問する</h3>
+                  <div class="ai-header-actions">
+                    <span class="ai-status-pill" id="aiStatusPill">設定確認中</span>
+                    <button class="btn btn-xs btn-outline" id="btnCopyAiPrompt" title="外部AIに貼れるプロンプトをコピー">プロンプトコピー</button>
+                  </div>
+                </div>
+
+                <div class="ai-quick-prompts" id="aiQuickPrompts">
+                  <button class="chip-btn" data-prompt="なぜ自分が選んだ選択肢は誤りで、正解の選択肢が正しいのか、決定的な違いを分かりやすく教えてください。">誤答の理由</button>
+                  <button class="chip-btn" data-prompt="ア・イ・ウ・エのすべての選択肢について、それぞれ正しい点・誤っている点と関連用語を簡潔に整理してください。">全選択肢の解説</button>
+                  <button class="chip-btn" data-prompt="この問題の重要ポイントを本番で忘れないための覚え方・見分け方のコツを教えてください。">覚え方のコツ</button>
+                  <button class="chip-btn" data-prompt="実務のシステム開発プロジェクトに例えると、この概念はどういう場面で使われますか？">実務の具体例</button>
+                </div>
+
+                <div class="ai-messages" id="aiMessages">
+                  <div class="ai-msg assistant">
+                    <div class="ai-msg-role">AI講師</div>
+                    <div class="ai-msg-content">この問題について分からない点や、選択肢ごとの違いなど何でも質問してください。</div>
+                  </div>
+                </div>
+
+                <form class="ai-input-row" id="aiChatForm">
+                  <input type="text" id="inpAiQuestion" class="input" placeholder="例：なぜアではなくイなのですか？" autocomplete="off" />
+                  <button type="submit" class="btn btn-primary" id="btnAiSend">送信</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Session Summary -->
+        <div id="quizSummaryContainer" class="card summary-card hidden">
+          <div class="summary-header">
+            <span class="tag" id="summaryRoundTag">セッション完了</span>
+            <h2 id="summaryHeadline">10問中 7問正解（70%）</h2>
+            <p class="muted-text" id="summarySubtext">午前II合格ライン（60%）をクリア！</p>
+          </div>
+
+          <div class="summary-stats-grid">
+            <div class="stat-box"><div class="stat-label">正答率</div><div class="stat-val" id="sumAccuracy">70%</div></div>
+            <div class="stat-box"><div class="stat-label">正解 / 出題</div><div class="stat-val" id="sumFraction">7 / 10</div></div>
+            <div class="stat-box"><div class="stat-label">平均解答時間</div><div class="stat-val" id="sumAvgTime">18秒</div></div>
+            <div class="stat-box"><div class="stat-label">ミス / 勘で正解</div><div class="stat-val danger-text" id="sumMistakes">3問</div></div>
+          </div>
+
+          <div class="summary-actions">
+            <button class="btn btn-danger btn-lg hidden" id="btnRetryMissed">
+              🔁 ミスした <span id="retryMissedCount">0</span> 問を今すぐ再出題する
+            </button>
+            <button class="btn btn-primary btn-lg" id="btnNextSet">次の10問へ進む →</button>
+            <button class="btn btn-outline btn-lg" id="btnBackDashboard">ダッシュボードへ戻る</button>
+          </div>
+
+          <div class="summary-list-wrap">
+            <h3>今回の解答一覧</h3>
+            <div id="summaryItemList" class="summary-item-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 3: WEAK QUESTIONS & MARKDOWN EXPORT ================= -->
+      <section id="view-weak" class="view hidden">
+        <div class="card">
+          <div class="card-header wrap-header">
+            <div>
+              <h2>苦手問題レビュー & Markdown出力</h2>
+              <p class="muted-text">複数回ミスした問題や「勘で正解」した問題を集中的に見直し、復習ノートをMarkdownで書き出せます。</p>
+            </div>
+            <div class="action-group">
+              <button class="btn btn-primary" id="btnPracticeWeak">🔁 表示中の苦手問題で演習</button>
+              <button class="btn btn-outline" id="btnCopyMarkdown">📋 Markdownをコピー</button>
+              <button class="btn btn-accent" id="btnDownloadMarkdown">⬇️ .md ダウンロード</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="filter-item">
+              <label for="selWeakThreshold">苦手認定基準</label>
+              <select id="selWeakThreshold" class="input input-sm">
+                <option value="2" selected>2回以上不正解（標準）</option>
+                <option value="1">1回以上不正解</option>
+                <option value="3">3回以上不正解</option>
+              </select>
+            </div>
+            <div class="filter-item">
+              <label for="selWeakCategory">分野</label>
+              <select id="selWeakCategory" class="input input-sm"></select>
+            </div>
+            <div class="filter-item">
+              <label for="selWeakSort">並び順</label>
+              <select id="selWeakSort" class="input input-sm">
+                <option value="wrongDesc">ミス回数が多い順</option>
+                <option value="predictDesc">2027年予測スコア順</option>
+                <option value="recentDesc">最近ミスした順</option>
+              </select>
+            </div>
+            <div class="filter-checks">
+              <label class="checkbox-row compact"><input type="checkbox" id="chkIncludeBookmarked" checked /><span>手動ブックマーク含む</span></label>
+              <label class="checkbox-row compact"><input type="checkbox" id="chkIncludeGuess" checked /><span>勘で正解含む</span></label>
+            </div>
+          </div>
+
+          <div class="md-options-bar">
+            <span class="md-opt-title">Markdown出力内容:</span>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncText" checked /><span>問題テキスト（OCR）</span></label>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncExplanation" checked /><span>解答ガイド・AI解説</span></label>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncMemo" checked /><span>自分用メモ</span></label>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncImage" checked /><span>画像相対パス</span></label>
+          </div>
+        </div>
+
+        <div id="weakListContainer" class="weak-list"></div>
+      </section>
+
+      <!-- ================= VIEW 4: QUESTION BROWSER ================= -->
+      <section id="view-browser" class="view hidden">
+        <div class="card">
+          <div class="filter-bar">
+            <input type="text" id="inpBrowserSearch" class="input input-sm search-input" placeholder="キーワード検索（タイトル・問題文・年度 R07等）..." />
+            <select id="selBrowserCategory" class="input input-sm"></select>
+            <select id="selBrowserRank" class="input input-sm">
+              <option value="all">全ランク (S〜C)</option>
+              <option value="S">Sランク（超本命）</option>
+              <option value="A">Aランク（重要）</option>
+              <option value="B">Bランク（標準）</option>
+              <option value="C">Cランク（補足）</option>
+            </select>
+            <select id="selBrowserStatus" class="input input-sm">
+              <option value="all">全ステータス</option>
+              <option value="unanswered">未解答のみ</option>
+              <option value="wrong">直近不正解</option>
+              <option value="correct">直近正解</option>
+              <option value="weak">苦手（2回以上ミス）</option>
+            </select>
+            <select id="selBrowserSort" class="input input-sm">
+              <option value="predictDesc">2027予測スコア順</option>
+              <option value="yearDesc">出題年度が新しい順</option>
+              <option value="countDesc">出題回数が多い順</option>
+              <option value="idAsc">ID順</option>
+            </select>
+            <button class="btn btn-sm btn-primary" id="btnPracticeFiltered">絞込結果から10問演習</button>
+          </div>
+          <div class="browser-meta-row">
+            <span class="muted-text" id="browserCountLabel">0件表示</span>
+          </div>
+        </div>
+        <div id="browserList" class="browser-list"></div>
+      </section>
+    </main>
+
+    <!-- IPA Official Attribution Footer -->
+    <footer class="ipa-footer">
+      <div class="ipa-footer-inner">
+        <p>
+          <strong>出典：</strong>独立行政法人情報処理推進機構（IPA）公表 プロジェクトマネージャ試験 午前Ⅱ 過去問題（平成28年度〜令和7年度）
+        </p>
+        <p class="muted-text">
+          ※ 学習ツールでの表示・検索・AI質問対応のため、IPA公表PDFからの1問単位のトリミング切り出しおよびOCRによるテキスト化（一部改変）を行っています。分野分類・2027年出題予測・ソフトウェア本体は本プロジェクト独自に作成したものです。
+        </p>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ================= SETTINGS MODAL ================= -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settingsModalTitle">設定（AIチャット・JSONデータ管理）</h2>
+        <button class="icon-btn" id="btnCloseSettings" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-section">
+          <h3>🤖 AI詳細解説・質問チャット設定</h3>
+          <p class="muted-text" id="aiModeNote">
+            GitHub Pages等の静的ホスティングでは、ブラウザから直接 Google Gemini API を呼び出せます（APIキーはこのブラウザの <code>localStorage</code> のみに保存されます）。OpenAI / Anthropic / Ollama を使う場合はローカルサーバー（<code>python3 server.py</code>）で起動してください。
+          </p>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="selAiProvider">AIプロバイダ</label>
+              <select id="selAiProvider" class="input">
+                <option value="gemini">Google Gemini API（静的サイト・ローカル両対応）</option>
+                <option value="openai">OpenAI API（ローカルサーバー経由）</option>
+                <option value="anthropic">Anthropic Claude API（ローカルサーバー経由）</option>
+                <option value="ollama">Ollama / ローカルLLM（ローカルサーバー経由）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="inpAiModel">モデル名</label>
+              <input type="text" id="inpAiModel" class="input" placeholder="gemini-2.5-flash" />
+            </div>
+          </div>
+          <div class="form-group" id="grpAiApiKey">
+            <label for="inpAiApiKey">APIキー <span class="muted-text" id="envKeyHint"></span></label>
+            <input type="password" id="inpAiApiKey" class="input" placeholder="お使いのAPIキーを入力（ブラウザのみに保存）" />
+          </div>
+          <div class="form-group hidden" id="grpAiBaseUrl">
+            <label for="inpAiBaseUrl">エンドポイント URL</label>
+            <input type="text" id="inpAiBaseUrl" class="input" placeholder="http://localhost:11434/v1" />
+          </div>
+          <button class="btn btn-primary btn-sm" id="btnSaveAiSettings">AI設定を保存</button>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="settings-section">
+          <h3>📦 問題JSON / 学習データ管理</h3>
+          <p class="muted-text" id="datasetInfoText">読み込み済み: data/questions.json</p>
+          <div class="settings-btn-row">
+            <label class="btn btn-outline btn-sm file-btn">
+              📂 カスタム問題JSONを読み込む
+              <input type="file" id="inpLoadQuestionsJson" accept=".json" hidden />
+            </label>
+            <button class="btn btn-outline btn-sm" id="btnDownloadQuestionsJson">⬇️ 現在の問題JSONを保存</button>
+          </div>
+
+          <div class="settings-btn-row" style="margin-top:12px;">
+            <button class="btn btn-outline btn-sm" id="btnExportProgress">💾 学習進捗をJSONバックアップ</button>
+            <label class="btn btn-outline btn-sm file-btn">
+              📥 学習進捗JSONを復元
+              <input type="file" id="inpImportProgress" accept=".json" hidden />
+            </label>
+            <button class="btn btn-danger-outline btn-sm" id="btnResetProgress">🗑 進捗を初期化</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= QUESTION PREVIEW MODAL ================= -->
+  <div class="modal-backdrop hidden" id="previewModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="previewModalTitle">問題詳細</h2>
+        <button class="icon-btn" id="btnClosePreview" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-body" id="previewModalBody"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

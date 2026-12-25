@@ -1,0 +1,1593 @@
+/* ==========================================================================
+   PM 午前II（科目A-2）過去問対策ツール 2027 — Public Edition (GitHub Pages + Local)
+   ========================================================================== */
+
+(() => {
+  "use strict";
+
+  const STORAGE_KEYS = {
+    PROGRESS: "pm_a2_public_progress_v1",
+    AI: "pm_a2_public_ai_settings_v1",
+    AI_EXPLAIN_CACHE: "pm_a2_public_ai_explanations_v1",
+    THEME: "pm_a2_public_theme_v1",
+  };
+
+  const state = {
+    dataset: null,
+    questions: [],
+    questionMap: new Map(),
+    isLocalServer: false,
+    serverConfig: {
+      envKeys: { gemini: false, openai: false, anthropic: false, ollama: false },
+      defaultModels: {
+        gemini: "gemini-2.5-flash",
+        openai: "gpt-4o-mini",
+        anthropic: "claude-3-5-haiku-latest",
+        ollama: "gemma3",
+      },
+      ollamaBaseUrl: "http://localhost:11434/v1",
+    },
+    progress: loadProgress(),
+    aiSettings: loadAiSettings(),
+    aiExplainCache: loadAiExplainCache(),
+    currentView: "dashboard",
+    session: null,
+    timerInterval: null,
+    aiConversation: [],
+    aiBusy: false,
+    forceLightImage: false,
+    showOcrText: false,
+  };
+
+  function defaultProgress() {
+    return { version: 1, records: {}, sessions: [] };
+  }
+
+  function loadProgress() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.PROGRESS);
+      if (!raw) return defaultProgress();
+      const parsed = JSON.parse(raw);
+      return { version: 1, records: parsed.records || {}, sessions: parsed.sessions || [] };
+    } catch {
+      return defaultProgress();
+    }
+  }
+
+  function saveProgress() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(state.progress));
+    } catch (e) {
+      console.error("Failed to save progress:", e);
+    }
+  }
+
+  function loadAiSettings() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.AI);
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return { provider: "gemini", model: "gemini-2.5-flash", apiKey: "", baseUrl: "http://localhost:11434/v1" };
+  }
+
+  function saveAiSettings() {
+    localStorage.setItem(STORAGE_KEYS.AI, JSON.stringify(state.aiSettings));
+  }
+
+  function loadAiExplainCache() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.AI_EXPLAIN_CACHE);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveAiExplainCache() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.AI_EXPLAIN_CACHE, JSON.stringify(state.aiExplainCache));
+    } catch {}
+  }
+
+  function getRecord(qId) {
+    if (!state.progress.records[qId]) {
+      state.progress.records[qId] = {
+        attempts: 0,
+        correct: 0,
+        wrong: 0,
+        wrongStreak: 0,
+        lastResult: null,
+        lastChoice: null,
+        wrongChoices: [],
+        lastConfidence: "high",
+        guessedCorrectCount: 0,
+        reviewDue: false,
+        bookmarked: false,
+        memo: "",
+        lastAnsweredAt: null,
+        totalTimeSec: 0,
+      };
+    }
+    return state.progress.records[qId];
+  }
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatTime(totalSec) {
+    const s = Math.max(0, Math.ceil(totalSec));
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function rankClass(rank) {
+    return `tag-${(rank || "c").toLowerCase()}`;
+  }
+
+  function isWeakQuestion(q, threshold = 2, includeBookmarked = true, includeGuess = true) {
+    const rec = state.progress.records[q.id];
+    if (!rec) return false;
+    if (rec.wrong >= threshold) return true;
+    if (includeBookmarked && rec.bookmarked) return true;
+    if (includeGuess && rec.guessedCorrectCount > 0 && rec.reviewDue) return true;
+    return false;
+  }
+
+  function assetUrl(relPath) {
+    return relPath.startsWith("./") || relPath.startsWith("/") ? relPath : `./${relPath}`;
+  }
+
+  // ================= Theme =================
+  function initTheme() {
+    const saved = localStorage.getItem(STORAGE_KEYS.THEME);
+    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    applyTheme(saved || (prefersDark ? "dark" : "light"));
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(STORAGE_KEYS.THEME, theme);
+    $("themeIcon").textContent = theme === "dark" ? "☀️" : "🌙";
+  }
+
+  function toggleTheme() {
+    applyTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark");
+  }
+
+  // ================= Init =================
+  async function init() {
+    initTheme();
+    bindEvents();
+
+    try {
+      const [qRes, cfgRes] = await Promise.all([
+        fetch("./data/questions.json"),
+        fetch("./api/config").catch(() => null),
+      ]);
+      if (!qRes.ok) throw new Error(`questions.json 読み込みエラー (${qRes.status})`);
+      const dataset = await qRes.json();
+      loadDatasetObject(dataset, "data/questions.json");
+
+      if (cfgRes && cfgRes.ok) {
+        const ct = cfgRes.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const cfg = await cfgRes.json();
+          if (cfg && cfg.mode === "local-server") {
+            state.isLocalServer = true;
+            state.serverConfig = cfg;
+          }
+        }
+      }
+      updateAiStatusPill();
+      $("loadingBanner").classList.add("hidden");
+      switchView("dashboard");
+    } catch (err) {
+      $("loadingBanner").innerHTML = `
+        <h3 class="danger-text">問題JSONの読み込みに失敗しました</h3>
+        <p class="muted-text">${escapeHtml(err.message)}</p>
+        <p class="muted-text">ローカルで確認する場合は <code>./start.sh</code> または <code>python3 server.py</code> で起動してアクセスしてください。</p>
+      `;
+    }
+  }
+
+  function loadDatasetObject(dataset, sourceLabel) {
+    if (!dataset || !Array.isArray(dataset.questions)) {
+      throw new Error("不正な問題JSON形式です（questions配列が必要です）。");
+    }
+    state.dataset = dataset;
+    state.questions = dataset.questions;
+    state.questionMap = new Map(state.questions.map((q) => [q.id, q]));
+
+    const cats = (dataset.meta && dataset.meta.categories) || deriveCategories(state.questions);
+    const catOpts = cats.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${c.count}問)</option>`).join("");
+    $("selCategory").innerHTML = catOpts;
+    $("selWeakCategory").innerHTML = `<option value="all">全分野</option>` + catOpts;
+    $("selBrowserCategory").innerHTML = `<option value="all">全分野</option>` + catOpts;
+
+    const yearMap = new Map();
+    for (const q of state.questions) {
+      for (const a of q.appearances || []) {
+        yearMap.set(a.era, {
+          era: a.era,
+          year: a.year,
+          label: a.sessionLabel || `${a.era}（${a.year}年）`,
+          count: (yearMap.get(a.era)?.count || 0) + 1,
+        });
+      }
+    }
+    const yearsSorted = [...yearMap.values()].sort((a, b) => b.year - a.year);
+    $("selYear").innerHTML = yearsSorted
+      .map((y) => `<option value="${y.era}">${escapeHtml(y.label)}（${y.year}年）— ${y.count}問</option>`)
+      .join("");
+
+    $("datasetInfoText").textContent = `読み込み済み: ${sourceLabel}（重複統合後 ${state.questions.length}問 / H28〜R07 延べ250問）`;
+    $("brandSub").textContent = `2027年合格ナビ · IPA過去問 H28〜R07 (${state.questions.length}問)`;
+  }
+
+  function deriveCategories(questions) {
+    const m = new Map();
+    for (const q of questions) {
+      if (!m.has(q.categoryId)) {
+        m.set(q.categoryId, { id: q.categoryId, group: q.group, name: q.category, isPmCore: !!q.isPmCore, count: 0 });
+      }
+      m.get(q.categoryId).count++;
+    }
+    return [...m.values()];
+  }
+
+  // ================= View Switching =================
+  function switchView(viewName) {
+    state.currentView = viewName;
+    document.querySelectorAll(".view").forEach((el) => el.classList.add("hidden"));
+    document.querySelectorAll(".nav-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.view === viewName));
+    $(`view-${viewName}`).classList.remove("hidden");
+
+    if (viewName === "dashboard") renderDashboard();
+    else if (viewName === "quiz") renderQuizViewState();
+    else if (viewName === "weak") renderWeakView();
+    else if (viewName === "browser") renderBrowserList();
+    updateHeaderStats();
+  }
+
+  function computeGlobalStats() {
+    const total = state.questions.length;
+    let answeredUnique = 0, totalAttempts = 0, totalCorrect = 0, latestCorrect = 0;
+    let highPriorityTotal = 0, highPriorityMastered = 0, weakCount = 0, reviewQueueCount = 0;
+
+    for (const q of state.questions) {
+      const rec = state.progress.records[q.id];
+      const isSA = q.predictionRank === "S" || q.predictionRank === "A";
+      if (isSA) highPriorityTotal++;
+      if (rec && rec.attempts > 0) {
+        answeredUnique++;
+        totalAttempts += rec.attempts;
+        totalCorrect += rec.correct;
+        if (rec.lastResult === "correct") {
+          latestCorrect++;
+          if (isSA) highPriorityMastered++;
+        }
+        if (rec.reviewDue) reviewQueueCount++;
+      }
+      if (isWeakQuestion(q, 2, true, true)) weakCount++;
+    }
+    return {
+      total,
+      answeredUnique,
+      answeredPct: total ? (answeredUnique / total) * 100 : 0,
+      totalAttempts,
+      totalCorrect,
+      accuracyPct: totalAttempts ? (totalCorrect / totalAttempts) * 100 : 0,
+      masteryPct: answeredUnique ? (latestCorrect / answeredUnique) * 100 : 0,
+      highPriorityTotal,
+      highPriorityMastered,
+      highPriorityPct: highPriorityTotal ? (highPriorityMastered / highPriorityTotal) * 100 : 0,
+      weakCount,
+      reviewQueueCount,
+    };
+  }
+
+  function updateHeaderStats() {
+    const s = computeGlobalStats();
+    $("miniAnswered").textContent = `${s.answeredPct.toFixed(0)}%`;
+    $("miniAccuracy").textContent = `${s.accuracyPct.toFixed(0)}%`;
+    $("navWeakCount").textContent = s.weakCount;
+  }
+
+  // ================= Dashboard =================
+  function renderDashboard() {
+    const s = computeGlobalStats();
+    $("kpiAnsweredPct").textContent = `${s.answeredPct.toFixed(1)}%`;
+    $("kpiAnsweredCount").textContent = `${s.answeredUnique} / ${s.total}問`;
+    $("kpiAnsweredBar").style.width = `${s.answeredPct}%`;
+
+    $("kpiAccuracyPct").textContent = `${s.accuracyPct.toFixed(1)}%`;
+    $("kpiMasterySub").textContent = `最新習得率 ${s.masteryPct.toFixed(1)}%`;
+    $("kpiAccuracyBar").style.width = `${s.accuracyPct}%`;
+
+    $("kpiHighPriorityPct").textContent = `${s.highPriorityPct.toFixed(1)}%`;
+    $("kpiHighPriorityCount").textContent = `${s.highPriorityMastered} / ${s.highPriorityTotal}問`;
+    $("kpiHighPriorityBar").style.width = `${s.highPriorityPct}%`;
+
+    $("kpiWeakCount").textContent = `${s.weakCount}問`;
+    $("kpiReviewQueueSub").textContent = `復習待ち ${s.reviewQueueCount}問`;
+
+    renderTrendChart();
+    renderCategoryProgress();
+    updateStartButtonLabel();
+  }
+
+  function renderTrendChart() {
+    const sessions = state.progress.sessions.slice(-14);
+    $("sessionCountLabel").textContent = `${state.progress.sessions.length}セッション完了`;
+    const container = $("trendChartContainer");
+    if (sessions.length === 0) {
+      container.innerHTML = `<p class="empty-hint">演習を完了すると正答率の推移グラフが表示されます。</p>`;
+      return;
+    }
+    const w = 560, h = 135, padL = 32, padR = 14, padT = 14, padB = 22;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const passY = padT + plotH * 0.4;
+    const step = sessions.length > 1 ? plotW / (sessions.length - 1) : 0;
+    const pts = sessions.map((s, idx) => {
+      const pct = s.total ? (s.correct / s.total) * 100 : 0;
+      return {
+        x: sessions.length === 1 ? padL + plotW / 2 : padL + idx * step,
+        y: padT + plotH * (1 - pct / 100),
+        pct, s, idx,
+      };
+    });
+    const polyline = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    const circles = pts.map((p) => `
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="${p.pct >= 60 ? "var(--success)" : "var(--danger)"}" stroke="var(--surface)" stroke-width="2">
+        <title>#${p.idx + 1} ${p.s.correct}/${p.s.total} (${p.pct.toFixed(0)}%)</title>
+      </circle>
+      <text x="${p.x.toFixed(1)}" y="${h - 5}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${p.pct.toFixed(0)}%</text>
+    `).join("");
+
+    container.innerHTML = `
+      <svg class="trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-width="1" />
+        <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="var(--border)" stroke-width="1" />
+        <line x1="${padL}" y1="${passY.toFixed(1)}" x2="${w - padR}" y2="${passY.toFixed(1)}" stroke="var(--warn)" stroke-dasharray="4 4" stroke-width="1.5" />
+        <text x="${padL - 4}" y="${passY.toFixed(1)}" dy="3" text-anchor="end" font-size="10" fill="var(--warn)">60%</text>
+        <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)">100</text>
+        <text x="${padL - 4}" y="${padT + plotH}" text-anchor="end" font-size="10" fill="var(--text-muted)">0</text>
+        ${pts.length > 1 ? `<polyline fill="none" stroke="var(--primary)" stroke-width="2.5" points="${polyline}" />` : ""}
+        ${circles}
+      </svg>
+    `;
+  }
+
+  function renderCategoryProgress() {
+    const cats = (state.dataset.meta && state.dataset.meta.categories) || deriveCategories(state.questions);
+    const groups = [
+      { title: "プロジェクトマネジメント中核分野（本番 約60%出題）", items: cats.filter((c) => c.isPmCore) },
+      { title: "関連分野：開発・サービス・法務・セキュリティ（本番 約40%出題）", items: cats.filter((c) => !c.isPmCore) },
+    ];
+    let html = "";
+    for (const g of groups) {
+      html += `<div class="category-group-title">${escapeHtml(g.title)}</div>`;
+      for (const c of g.items) {
+        const qs = state.questions.filter((q) => q.categoryId === c.id);
+        let ans = 0, cor = 0, att = 0;
+        for (const q of qs) {
+          const rec = state.progress.records[q.id];
+          if (rec && rec.attempts > 0) { ans++; att += rec.attempts; cor += rec.correct; }
+        }
+        const ansPct = qs.length ? (ans / qs.length) * 100 : 0;
+        const accPct = att ? (cor / att) * 100 : 0;
+        html += `
+          <div class="cat-row" data-cat-id="${escapeHtml(c.id)}" title="${escapeHtml(c.name)}の10問演習を開始">
+            <div class="cat-name">${escapeHtml(c.name)}</div>
+            <div class="cat-bars">
+              <div class="cat-bar-mini"><div style="width:${ansPct}%;background:var(--primary)"></div></div>
+              <div class="cat-bar-mini"><div style="width:${accPct}%;background:${accPct >= 60 ? "var(--success)" : att ? "var(--danger)" : "transparent"}"></div></div>
+            </div>
+            <div class="cat-stats">
+              <div>解答 <strong>${ans}/${qs.length}</strong></div>
+              <div>正答 <strong>${att ? accPct.toFixed(0) + "%" : "—"}</strong></div>
+            </div>
+          </div>
+        `;
+      }
+    }
+    $("categoryProgressList").innerHTML = html;
+    $("categoryProgressList").querySelectorAll(".cat-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        $("selMode").value = "category";
+        onModeChange();
+        $("selCategory").value = row.dataset.catId;
+        $("selCount").value = "10";
+        startQuizFromDashboard();
+      });
+    });
+  }
+
+  // ================= Queue Selection Engine =================
+  function buildQuestionQueue({ mode, categoryId, era, count, mixReview, examRatio }) {
+    let pool = [...state.questions];
+    let modeLabel = "2027年出題予測優先";
+
+    if (mode === "mock25") {
+      count = 25; examRatio = true; modeLabel = "本番シミュレーション模試 (25問)";
+    } else if (mode === "category") {
+      pool = pool.filter((q) => q.categoryId === categoryId);
+      modeLabel = `分野別: ${pool[0]?.category || categoryId}`;
+      examRatio = false;
+    } else if (mode === "year") {
+      pool = pool
+        .filter((q) => (q.appearances || []).some((a) => a.era === era))
+        .sort((a, b) => {
+          const qa = a.appearances.find((x) => x.era === era)?.questionNo || 99;
+          const qb = b.appearances.find((x) => x.era === era)?.questionNo || 99;
+          return qa - qb;
+        });
+      modeLabel = `年度別過去問: ${era}`;
+      return { queue: pool.slice(0, count), modeLabel };
+    } else if (mode === "weak") {
+      pool = pool.filter((q) => isWeakQuestion(q, 2, true, true));
+      if (pool.length === 0) pool = state.questions.filter((q) => (state.progress.records[q.id]?.wrong || 0) >= 1);
+      pool.sort((a, b) => (state.progress.records[b.id]?.wrong || 0) - (state.progress.records[a.id]?.wrong || 0) || b.predictionScore - a.predictionScore);
+      return { queue: pool.slice(0, count), modeLabel: "苦手問題集中" };
+    } else if (mode === "review") {
+      pool = pool.filter((q) => {
+        const rec = state.progress.records[q.id];
+        return rec && (rec.reviewDue || rec.wrong > 0);
+      });
+      pool.sort((a, b) => {
+        const ra = state.progress.records[a.id], rb = state.progress.records[b.id];
+        return (rb.reviewDue ? 1 : 0) - (ra.reviewDue ? 1 : 0) || rb.wrong - ra.wrong || b.predictionScore - a.predictionScore;
+      });
+      return { queue: pool.slice(0, count), modeLabel: "ミス問題・要復習優先" };
+    } else if (mode === "unanswered") {
+      pool = pool.filter((q) => !state.progress.records[q.id] || state.progress.records[q.id].attempts === 0);
+      modeLabel = "未解答（2027予測優先）";
+    } else if (mode === "random") {
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      return { queue: pool.slice(0, count), modeLabel: "ランダム演習" };
+    }
+
+    const scored = pool.map((q) => {
+      const rec = state.progress.records[q.id];
+      let priority = q.predictionScore;
+      if (!rec || rec.attempts === 0) priority += 28;
+      else if (rec.reviewDue) priority += 32 + Math.min(15, rec.wrong * 5);
+      else if (rec.lastResult === "correct") priority -= 35 + Math.min(20, rec.correct * 4);
+      priority += Math.random() * 4;
+      return { q, priority };
+    });
+    scored.sort((a, b) => b.priority - a.priority);
+
+    const chosen = [];
+    const chosenIds = new Set();
+
+    if (mixReview && mode !== "unanswered") {
+      const due = state.questions
+        .filter((q) => state.progress.records[q.id]?.reviewDue && pool.some((p) => p.id === q.id))
+        .sort((a, b) => (state.progress.records[b.id]?.wrong || 0) - (state.progress.records[a.id]?.wrong || 0) || b.predictionScore - a.predictionScore);
+      const reviewSlots = Math.min(3, Math.floor(count * 0.3), due.length);
+      for (let i = 0; i < reviewSlots; i++) {
+        chosen.push(due[i]);
+        chosenIds.add(due[i].id);
+      }
+    }
+
+    const limit = Math.min(count, pool.length);
+    const remaining = Math.max(0, limit - chosen.length);
+    if (examRatio && remaining > 0) {
+      const targetPm = Math.round(limit * 0.6);
+      const needPm = Math.max(0, targetPm - chosen.filter((q) => q.isPmCore).length);
+      const needOther = Math.max(0, remaining - needPm);
+      for (const item of scored.filter((x) => x.q.isPmCore && !chosenIds.has(x.q.id)).slice(0, needPm)) {
+        chosen.push(item.q); chosenIds.add(item.q.id);
+      }
+      for (const item of scored.filter((x) => !x.q.isPmCore && !chosenIds.has(x.q.id)).slice(0, needOther)) {
+        chosen.push(item.q); chosenIds.add(item.q.id);
+      }
+    }
+    for (const item of scored) {
+      if (chosen.length >= limit) break;
+      if (!chosenIds.has(item.q.id)) { chosen.push(item.q); chosenIds.add(item.q.id); }
+    }
+    return { queue: chosen, modeLabel };
+  }
+
+  function parseTimerConfig() {
+    if ($("selMode").value === "mock25") return { type: "session", totalSec: 2400 };
+    const val = $("selTimer").value;
+    if (val === "none") return { type: "none", totalSec: 0 };
+    if (val === "custom") {
+      const cType = $("selCustomTimerType").value;
+      const cNum = Math.max(1, parseInt($("inpCustomTimerVal").value, 10) || 10);
+      return { type: cType, totalSec: cType === "session" ? cNum * 60 : cNum };
+    }
+    const [type, secStr] = val.split(":");
+    return { type, totalSec: parseInt(secStr, 10) || 600 };
+  }
+
+  function startQuizFromDashboard() {
+    const mode = $("selMode").value;
+    const count = mode === "mock25" ? 25 : parseInt($("selCount").value, 10) || 10;
+    const originConfig = {
+      mode,
+      categoryId: $("selCategory").value,
+      era: $("selYear").value,
+      count,
+      mixReview: $("chkMixReview").checked,
+      examRatio: $("chkExamRatio").checked,
+    };
+    const { queue, modeLabel } = buildQuestionQueue(originConfig);
+    if (queue.length === 0) {
+      showToast("条件に一致する問題がありません。別のモードをお試しください。");
+      return;
+    }
+    launchSession({ queue, modeLabel, timerConfig: parseTimerConfig(), isRetry: false, originConfig });
+  }
+
+  function launchSession({ queue, modeLabel, timerConfig, isRetry, originConfig }) {
+    stopTimer();
+    state.session = {
+      queue,
+      index: 0,
+      modeLabel,
+      timerConfig: timerConfig || { type: "none", totalSec: 0 },
+      remainingSec: timerConfig ? timerConfig.totalSec : 0,
+      paused: false,
+      isRetry: !!isRetry,
+      originConfig: originConfig || null,
+      answeredCurrent: false,
+      currentConfidence: "high",
+      questionStartedAt: Date.now(),
+      results: [],
+      finished: false,
+    };
+    switchView("quiz");
+    renderCurrentQuestion();
+    startTimerIfNeeded();
+  }
+
+  // ================= Timer =================
+  function stopTimer() {
+    if (state.timerInterval) { clearInterval(state.timerInterval); state.timerInterval = null; }
+  }
+
+  function startTimerIfNeeded() {
+    stopTimer();
+    const sess = state.session;
+    if (!sess || sess.finished) return;
+    if (!sess.timerConfig || sess.timerConfig.type === "none") {
+      $("quizTimerArea").classList.add("hidden");
+      return;
+    }
+    $("quizTimerArea").classList.remove("hidden");
+    if (sess.timerConfig.type === "perq") sess.remainingSec = sess.timerConfig.totalSec;
+    updateTimerUI();
+    state.timerInterval = setInterval(() => {
+      if (!state.session || state.session.finished || state.session.paused) return;
+      if (state.session.timerConfig.type === "perq" && state.session.answeredCurrent) return;
+      state.session.remainingSec = Math.max(0, state.session.remainingSec - 1);
+      updateTimerUI();
+      if (state.session.remainingSec <= 0) onTimeUp();
+    }, 1000);
+  }
+
+  function updateTimerUI() {
+    const sess = state.session;
+    if (!sess || sess.timerConfig.type === "none") return;
+    const pct = sess.timerConfig.totalSec > 0 ? (sess.remainingSec / sess.timerConfig.totalSec) * 100 : 0;
+    const disp = $("timerDisplay"), fill = $("timerBarFill");
+    disp.textContent = formatTime(sess.remainingSec);
+    fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    disp.classList.remove("warn", "danger");
+    fill.classList.remove("warn", "danger");
+    if (pct <= 10) { disp.classList.add("danger"); fill.classList.add("danger"); }
+    else if (pct <= 25) { disp.classList.add("warn"); fill.classList.add("warn"); }
+    $("btnPauseTimer").textContent = sess.paused ? "▶" : "⏸";
+  }
+
+  function onTimeUp() {
+    const sess = state.session;
+    if (!sess || sess.finished) return;
+    if (sess.timerConfig.type === "perq") {
+      if (!sess.answeredCurrent) {
+        showToast("⏰ 時間切れ！未解答として採点しました。");
+        submitAnswer(null, true);
+      }
+    } else if (sess.timerConfig.type === "session") {
+      stopTimer();
+      showToast("⏰ セット制限時間が終了しました！");
+      if (!sess.answeredCurrent) recordTimeOutForIndex(sess.index);
+      for (let i = sess.index + 1; i < sess.queue.length; i++) recordTimeOutForIndex(i);
+      finishSession();
+    }
+  }
+
+  function recordTimeOutForIndex(idx) {
+    const q = state.session.queue[idx];
+    const rec = getRecord(q.id);
+    rec.attempts++; rec.wrong++; rec.wrongStreak++;
+    rec.lastResult = "wrong"; rec.lastChoice = "時間切れ"; rec.reviewDue = true;
+    rec.lastAnsweredAt = new Date().toISOString();
+    state.session.results.push({ question: q, choice: "時間切れ", correct: false, confidence: "guess", elapsedSec: 0, timedOut: true });
+    saveProgress();
+  }
+
+  // ================= Quiz UI =================
+  function renderQuizViewState() {
+    const sess = state.session;
+    if (!sess) {
+      $("quizEmptyState").classList.remove("hidden");
+      $("quizActiveContainer").classList.add("hidden");
+      $("quizSummaryContainer").classList.add("hidden");
+      return;
+    }
+    $("quizEmptyState").classList.add("hidden");
+    $("quizActiveContainer").classList.toggle("hidden", sess.finished);
+    $("quizSummaryContainer").classList.toggle("hidden", !sess.finished);
+  }
+
+  function renderCurrentQuestion() {
+    const sess = state.session;
+    if (!sess || sess.finished) return;
+    const q = sess.queue[sess.index];
+    const rec = getRecord(q.id);
+
+    sess.answeredCurrent = false;
+    sess.currentConfidence = "high";
+    sess.questionStartedAt = Date.now();
+    state.aiConversation = [];
+
+    if (sess.timerConfig.type === "perq") {
+      sess.remainingSec = sess.timerConfig.totalSec;
+      updateTimerUI();
+    }
+
+    $("quizCounter").textContent = `問 ${sess.index + 1} / ${sess.queue.length}`;
+    $("quizModeBadge").textContent = sess.modeLabel;
+    $("quizRetryBadge").classList.toggle("hidden", !sess.isRetry);
+
+    $("qCategoryChip").textContent = q.category;
+    $("qSubtheme").textContent = q.title;
+    const rankEl = $("qRankBadge");
+    rankEl.className = `rank-badge ${rankClass(q.predictionRank)}`;
+    rankEl.textContent = `2027予測 ${q.predictionRank} · ${q.predictionScore}点`;
+    updateBookmarkBtn(rec.bookmarked);
+
+    $("qYearsList").innerHTML = (q.appearances || [])
+      .map((a) => `<span class="year-pill">${escapeHtml(a.code)} (${a.year})</span>`).join("");
+    $("qReasonsList").innerHTML = (q.predictionReasons || [])
+      .map((r) => `<span class="reason-pill">${escapeHtml(r)}</span>`).join("");
+    $("qCitationStrip").textContent = q.citation || "";
+
+    const histStrip = $("qHistoryStrip");
+    if (rec.attempts > 0) {
+      const parts = [`過去の履歴: ${rec.attempts}回解答（正解 ${rec.correct} / ミス ${rec.wrong}）`];
+      if (rec.lastChoice && rec.lastResult === "wrong") parts.push(`前回の誤答: 「${rec.lastChoice}」`);
+      if (rec.reviewDue) parts.push("📌 要復習対象");
+      histStrip.textContent = parts.join(" ｜ ");
+      histStrip.classList.remove("hidden");
+    } else {
+      histStrip.classList.add("hidden");
+    }
+
+    $("qIdLabel").textContent = `ID: ${q.id}（${q.group}）`;
+    const img = $("qImage");
+    img.src = assetUrl(q.imagePath);
+    img.alt = q.citation || q.title;
+    $("qImageWrap").classList.toggle("force-light", state.forceLightImage);
+    $("qOcrText").textContent = q.questionText || "(テキストなし)";
+    $("qOcrText").classList.toggle("hidden", !state.showOcrText);
+
+    document.querySelectorAll(".conf-btn").forEach((b) => { b.classList.toggle("active", b.dataset.conf === "high"); b.disabled = false; });
+    document.querySelectorAll(".choice-btn").forEach((b) => { b.disabled = false; b.classList.remove("correct", "wrong"); });
+    $("answerFeedbackPanel").classList.add("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function updateBookmarkBtn(bookmarked) {
+    const btn = $("btnToggleBookmark");
+    btn.textContent = bookmarked ? "★ 苦手登録済" : "☆ 苦手登録";
+    btn.classList.toggle("btn-danger-outline", bookmarked);
+    btn.classList.toggle("btn-outline", !bookmarked);
+  }
+
+  function submitAnswer(choice, timedOut = false) {
+    const sess = state.session;
+    if (!sess || sess.answeredCurrent || sess.finished) return;
+    sess.answeredCurrent = true;
+
+    const q = sess.queue[sess.index];
+    const rec = getRecord(q.id);
+    const elapsedSec = Math.max(1, Math.round((Date.now() - sess.questionStartedAt) / 1000));
+    const isCorrect = !timedOut && choice === q.answer;
+    const conf = sess.currentConfidence;
+
+    rec.attempts++;
+    rec.totalTimeSec += elapsedSec;
+    rec.lastChoice = timedOut ? "時間切れ" : choice;
+    rec.lastConfidence = conf;
+    rec.lastAnsweredAt = new Date().toISOString();
+
+    if (isCorrect) {
+      rec.correct++; rec.wrongStreak = 0; rec.lastResult = "correct";
+      if (conf === "guess") { rec.guessedCorrectCount++; rec.reviewDue = true; }
+      else rec.reviewDue = false;
+    } else {
+      rec.wrong++; rec.wrongStreak++; rec.lastResult = "wrong";
+      if (choice && !rec.wrongChoices.includes(choice)) rec.wrongChoices.push(choice);
+      rec.reviewDue = true;
+    }
+    saveProgress();
+    updateHeaderStats();
+
+    sess.results.push({ question: q, choice: timedOut ? "時間切れ" : choice, correct: isCorrect, confidence: conf, elapsedSec, timedOut });
+
+    document.querySelectorAll(".choice-btn").forEach((btn) => {
+      btn.disabled = true;
+      const c = btn.dataset.choice;
+      if (c === q.answer) btn.classList.add("correct");
+      else if (c === choice && !isCorrect) btn.classList.add("wrong");
+    });
+    document.querySelectorAll(".conf-btn").forEach((b) => (b.disabled = true));
+
+    const banner = $("resultBanner");
+    banner.className = `result-banner ${isCorrect ? "is-correct" : "is-wrong"}`;
+    $("resultIcon").textContent = isCorrect ? "⭕" : "❌";
+    if (isCorrect) {
+      $("resultTitle").textContent = conf === "guess" ? "正解！（勘で解答 → 要復習に記録）" : "正解！";
+      $("resultSub").textContent = `IPA公式正解は「${q.answer}」（所要時間 ${elapsedSec}秒）`;
+    } else {
+      $("resultTitle").textContent = timedOut ? "時間切れ（不正解）" : `不正解（あなた：${choice} → 正解：${q.answer}）`;
+      const weakNotice = rec.wrong >= 2 ? ` ／ 累計${rec.wrong}回ミス（苦手問題に登録されました）` : " ／ 後から再出題キューに追加しました";
+      $("resultSub").textContent = `所要時間 ${elapsedSec}秒${weakNotice}`;
+    }
+
+    const isLast = sess.index + 1 >= sess.queue.length;
+    $("btnNextQuestion").textContent = isLast ? "結果を見る [Enter] →" : "次の問題へ [Enter] →";
+
+    $("explanationBody").textContent = q.explanation || "";
+    renderCachedAiExplanation(q.id);
+
+    $("txtQuestionMemo").value = rec.memo || "";
+    $("memoSavedBadge").classList.add("hidden");
+
+    resetAiChatForQuestion(q, timedOut ? "時間切れ" : choice, isCorrect);
+    $("answerFeedbackPanel").classList.remove("hidden");
+    setTimeout(() => banner.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+  }
+
+  function renderCachedAiExplanation(qId) {
+    const cached = state.aiExplainCache[qId];
+    const box = $("aiExplainBox");
+    if (cached) {
+      $("aiExplainBody").textContent = cached;
+      box.classList.remove("hidden");
+    } else {
+      box.classList.add("hidden");
+      $("aiExplainBody").textContent = "";
+    }
+  }
+
+  function nextQuestionOrFinish() {
+    const sess = state.session;
+    if (!sess || !sess.answeredCurrent) return;
+    if (sess.index + 1 < sess.queue.length) { sess.index++; renderCurrentQuestion(); }
+    else finishSession();
+  }
+
+  function finishSession() {
+    stopTimer();
+    const sess = state.session;
+    if (!sess) return;
+    sess.finished = true;
+
+    const total = sess.results.length;
+    const correctCount = sess.results.filter((r) => r.correct).length;
+    const pct = total ? (correctCount / total) * 100 : 0;
+    const avgSec = total ? Math.round(sess.results.reduce((a, r) => a + r.elapsedSec, 0) / total) : 0;
+    const missedOrGuess = sess.results.filter((r) => !r.correct || r.confidence === "guess");
+    const missedOnly = sess.results.filter((r) => !r.correct);
+
+    state.progress.sessions.push({ date: new Date().toISOString(), mode: sess.modeLabel, total, correct: correctCount, avgSec, isRetry: sess.isRetry });
+    if (state.progress.sessions.length > 100) state.progress.sessions = state.progress.sessions.slice(-100);
+    saveProgress();
+    updateHeaderStats();
+
+    $("summaryRoundTag").textContent = sess.isRetry ? "🔁 再出題ラウンド完了" : `${sess.modeLabel} 完了`;
+    $("summaryHeadline").textContent = `${total}問中 ${correctCount}問正解（${pct.toFixed(0)}%）`;
+    $("summarySubtext").textContent =
+      pct >= 80 ? "素晴らしい出来です！本試験でも余裕の合格水準です。"
+      : pct >= 60 ? "午前II合格ライン（60%）をクリア！ミス問題を復習して盤石にしましょう。"
+      : "合格ライン（60%）まであと一歩。ミスした問題をすぐ再出題して定着させましょう！";
+
+    $("sumAccuracy").textContent = `${pct.toFixed(0)}%`;
+    $("sumFraction").textContent = `${correctCount} / ${total}`;
+    $("sumAvgTime").textContent = `${avgSec}秒`;
+    $("sumMistakes").textContent = `${missedOrGuess.length}問`;
+
+    const retryBtn = $("btnRetryMissed");
+    const retryTargets = missedOnly.length > 0 ? missedOnly : missedOrGuess;
+    if (retryTargets.length > 0) {
+      $("retryMissedCount").textContent = retryTargets.length;
+      retryBtn.classList.remove("hidden");
+      retryBtn.onclick = () => launchSession({
+        queue: retryTargets.map((r) => r.question),
+        modeLabel: `${sess.modeLabel}（ミス再出題）`,
+        timerConfig: { type: "none", totalSec: 0 },
+        isRetry: true,
+        originConfig: sess.originConfig,
+      });
+    } else {
+      retryBtn.classList.add("hidden");
+    }
+
+    $("summaryItemList").innerHTML = sess.results.map((r, i) => {
+      const badge = r.correct
+        ? r.confidence === "guess" ? `<span class="tag tag-warn">⭕ 勘で正解</span>` : `<span class="tag tag-success">⭕ 正解</span>`
+        : `<span class="tag tag-danger">❌ 不正解 (${escapeHtml(r.choice)}→${escapeHtml(r.question.answer)})</span>`;
+      return `
+        <div class="summary-item" data-qid="${escapeHtml(r.question.id)}">
+          <div class="summary-item-left">
+            <span class="muted-text">#${i + 1}</span>
+            ${badge}
+            <span class="summary-item-title">[${escapeHtml(r.question.category)}] ${escapeHtml(r.question.title)}</span>
+          </div>
+          <div class="browser-row-right">
+            <span class="tag ${rankClass(r.question.predictionRank)}">予測${r.question.predictionRank}</span>
+            <span class="muted-text">${r.elapsedSec}秒</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+    $("summaryItemList").querySelectorAll(".summary-item").forEach((el) => el.addEventListener("click", () => openPreviewModal(el.dataset.qid)));
+
+    renderQuizViewState();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ================= AI Engine (Direct Browser Gemini on GitHub Pages + Local Server Proxy) =================
+  function canCallAiLive() {
+    const p = state.aiSettings.provider;
+    const key = (state.aiSettings.apiKey || "").trim();
+    if (state.isLocalServer) {
+      if (p === "ollama") return true;
+      return Boolean(key || state.serverConfig.envKeys[p]);
+    }
+    // Static mode (GitHub Pages): Gemini supports direct CORS calls from browser
+    return p === "gemini" && Boolean(key);
+  }
+
+  function updateAiStatusPill() {
+    const pill = $("aiStatusPill");
+    const p = state.aiSettings.provider.toUpperCase();
+    if (canCallAiLive()) {
+      pill.textContent = state.isLocalServer ? `${p} 接続可 (ローカル)` : `${p} 接続可 (ブラウザ直接)`;
+      pill.classList.add("ready");
+    } else if (!state.isLocalServer && state.aiSettings.provider !== "gemini") {
+      pill.textContent = "静的サイトではGeminiのみ直接接続可";
+      pill.classList.remove("ready");
+    } else {
+      pill.textContent = "APIキー未設定（設定またはプロンプトコピー利用可）";
+      pill.classList.remove("ready");
+    }
+  }
+
+  function buildBrowserSystemPrompt(q, userChoice) {
+    const refs = (q.appearances || []).map((a) => `${a.sessionLabel || a.era} 問${a.questionNo}`).join(", ");
+    return [
+      "あなたはIPA プロジェクトマネージャ試験（午前II / 科目A-2）の専門講師です。",
+      "2027年本試験に向けて、簡潔で論理的かつ分かりやすい日本語で回答してください。",
+      "・正解の理由だけでなく、ア・イ・ウ・エ各選択肢の正誤理由や関連用語を明確に整理してください。",
+      "・本番で使える覚え方・見分け方のコツも適宜添えてください。",
+      "",
+      `【出典】${q.citation || refs}`,
+      `【分野】${q.group} / ${q.category}`,
+      `【IPA公式正解】${q.answer}`,
+      `【ユーザーの解答】${userChoice || "未解答"}`,
+      "",
+      "【問題文（OCR抽出テキスト・一部誤認識の可能性あり）】",
+      q.questionText || "(テキストなし)",
+    ].join("\n");
+  }
+
+  async function requestAiCompletion(q, userChoice, messages) {
+    const p = state.aiSettings.provider;
+    const apiKey = (state.aiSettings.apiKey || "").trim();
+    const model = (state.aiSettings.model || "").trim() || state.serverConfig.defaultModels[p] || "gemini-2.5-flash";
+
+    if (state.isLocalServer) {
+      const res = await fetch("./api/ai-chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: p,
+          apiKey,
+          model,
+          baseUrl: state.aiSettings.baseUrl,
+          question: q,
+          userAnswer: userChoice,
+          messages,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "AI APIエラー");
+      return data.reply;
+    }
+
+    // Direct browser Gemini call (works on GitHub Pages!)
+    if (p !== "gemini") {
+      throw new Error("静的ホスティング（GitHub Pages等）ではブラウザCORS制限のため Google Gemini API のみ直接接続できます。OpenAI / Anthropic / Ollama を使う場合はローカルで python3 server.py を起動してください。");
+    }
+    if (!apiKey) {
+      throw new Error("Gemini APIキーが未設定です。右上の「⚙️ 設定」からAPIキーを入力するか、「プロンプトコピー」をご利用ください。");
+    }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const contents = messages.map((m) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: m.content }],
+    }));
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: buildBrowserSystemPrompt(q, userChoice) }] },
+        contents,
+        generationConfig: { temperature: 0.4, maxOutputTokens: 1600 },
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error?.message || `Gemini APIエラー (HTTP ${res.status})`);
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const text = parts.map((x) => x.text || "").join("").trim();
+    if (!text) throw new Error("Geminiから空の応答が返りました。");
+    return text;
+  }
+
+  async function generateDetailedAiExplanation(forceRegenerate = false) {
+    const sess = state.session;
+    if (!sess) return;
+    const q = sess.queue[sess.index];
+    if (!forceRegenerate && state.aiExplainCache[q.id]) {
+      renderCachedAiExplanation(q.id);
+      return;
+    }
+    if (!canCallAiLive()) {
+      showToast("⚙️ 設定から Gemini API キーを設定すると詳細解説を自動生成できます（プロンプトコピーも利用可）");
+      openSettingsModal();
+      return;
+    }
+
+    const btn = $("btnGenerateAiExplain");
+    const regen = $("btnRegenerateAiExplain");
+    btn.disabled = true;
+    regen.disabled = true;
+    $("aiExplainBox").classList.remove("hidden");
+    $("aiExplainBody").textContent = "AIが全選択肢の詳細解説を作成しています...";
+
+    try {
+      const lastRes = sess.results[sess.results.length - 1];
+      const prompt = [
+        "この問題について、以下の構成で簡潔かつ分かりやすい解説を作成してください：",
+        "1. 正解の根拠（なぜ公式正解が正しいのか）",
+        "2. 各選択肢（ア・イ・ウ・エ）の正誤ポイント整理",
+        "3. 2027年本試験に向けた覚え方・重要キーワード",
+      ].join("\n");
+      const reply = await requestAiCompletion(q, lastRes?.choice || "", [{ role: "user", content: prompt }]);
+      state.aiExplainCache[q.id] = reply;
+      saveAiExplainCache();
+      $("aiExplainBody").textContent = reply;
+      showToast("AI詳細解説を生成・保存しました！");
+    } catch (err) {
+      $("aiExplainBody").textContent = `⚠️ 生成エラー: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      regen.disabled = false;
+    }
+  }
+
+  function resetAiChatForQuestion(q, userChoice, isCorrect) {
+    state.aiConversation = [];
+    const intro = isCorrect
+      ? `正解お見事です！「${q.title}」について深掘りしたい点や、他の選択肢の違いがあれば聞いてください。`
+      : `「${userChoice}」を選択されました（IPA公式正解は「${q.answer}」）。なぜ誤りだったか、全選択肢の違いや覚え方のコツなど何でも質問してください。`;
+    $("aiMessages").innerHTML = `
+      <div class="ai-msg assistant">
+        <div class="ai-msg-role">AI講師</div>
+        <div class="ai-msg-content">${escapeHtml(intro)}</div>
+      </div>
+    `;
+    $("inpAiQuestion").value = "";
+    updateAiStatusPill();
+  }
+
+  function appendAiMessage(role, text) {
+    const box = $("aiMessages");
+    const div = document.createElement("div");
+    div.className = `ai-msg ${role}`;
+    div.innerHTML = `<div class="ai-msg-role">${role === "user" ? "あなた" : "AI講師"}</div><div class="ai-msg-content">${escapeHtml(text)}</div>`;
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+    return div;
+  }
+
+  async function sendAiQuestion(questionText) {
+    const sess = state.session;
+    if (!sess || state.aiBusy) return;
+    const text = (questionText || "").trim();
+    if (!text) return;
+
+    const q = sess.queue[sess.index];
+    const lastRes = sess.results[sess.results.length - 1];
+    const userChoice = lastRes ? lastRes.choice : "";
+
+    appendAiMessage("user", text);
+    state.aiConversation.push({ role: "user", content: text });
+    $("inpAiQuestion").value = "";
+
+    if (!canCallAiLive()) {
+      const hint = [
+        "【AI API未設定のためオフライン案内】",
+        `・出典: ${q.citation || q.id}`,
+        `・IPA公式正解: ${q.answer}${userChoice && userChoice !== q.answer ? `（あなたの解答: ${userChoice}）` : ""}`,
+        `・2027年予測根拠: ${(q.predictionReasons || []).join(" / ") || "IPA過去問収録"}`,
+        "",
+        "💡 右上の「⚙️ 設定」から Gemini API キーを設定すると、その場でAI講師と対話できます（GitHub Pagesでも動作）。",
+        "また、右上の「プロンプトコピー」ボタンで問題文付きの質問文をコピーし、手元の ChatGPT / Gemini / Claude に貼り付けて聞くこともできます。",
+      ].join("\n");
+      appendAiMessage("assistant", hint);
+      return;
+    }
+
+    state.aiBusy = true;
+    $("btnAiSend").disabled = true;
+    const thinkingEl = appendAiMessage("assistant", "考えています...");
+    try {
+      const reply = await requestAiCompletion(q, userChoice, state.aiConversation);
+      thinkingEl.querySelector(".ai-msg-content").textContent = reply;
+      state.aiConversation.push({ role: "assistant", content: reply });
+    } catch (err) {
+      thinkingEl.querySelector(".ai-msg-content").textContent = `⚠️ ${err.message}`;
+    } finally {
+      state.aiBusy = false;
+      $("btnAiSend").disabled = false;
+      $("aiMessages").scrollTop = $("aiMessages").scrollHeight;
+    }
+  }
+
+  function copyExternalAiPrompt() {
+    const sess = state.session;
+    if (!sess) return;
+    const q = sess.queue[sess.index];
+    const lastRes = sess.results[sess.results.length - 1];
+    const prompt = [
+      "IPA プロジェクトマネージャ試験 午前II（科目A-2）の以下の過去問題について詳しく解説してください。",
+      "",
+      `【出典】${q.citation || q.id}`,
+      `【分野】${q.category}`,
+      `【自分の解答】${lastRes ? lastRes.choice : "未解答"}（IPA公式正解：${q.answer}）`,
+      "",
+      "【問題文（OCR抽出テキスト）】",
+      q.questionText || "",
+      "",
+      "【質問】",
+      "1. なぜ正解の選択肢が正しいのか、自分の選んだ選択肢がなぜ誤りなのか",
+      "2. ア・イ・ウ・エすべての選択肢の用語・解説",
+      "3. 本番で迷わないための覚え方のコツ",
+    ].join("\n");
+    navigator.clipboard.writeText(prompt).then(
+      () => showToast("AI質問用プロンプトをクリップボードにコピーしました！"),
+      () => showToast("クリップボードへのコピーに失敗しました。")
+    );
+  }
+
+  // ================= Weak Questions & Markdown Export =================
+  function getFilteredWeakQuestions() {
+    const threshold = parseInt($("selWeakThreshold").value, 10) || 2;
+    const catId = $("selWeakCategory").value;
+    const incBook = $("chkIncludeBookmarked").checked;
+    const incGuess = $("chkIncludeGuess").checked;
+    const sortBy = $("selWeakSort").value;
+
+    const list = state.questions.filter((q) => {
+      if (catId !== "all" && q.categoryId !== catId) return false;
+      return isWeakQuestion(q, threshold, incBook, incGuess);
+    });
+    list.sort((a, b) => {
+      const ra = getRecord(a.id), rb = getRecord(b.id);
+      if (sortBy === "wrongDesc") return rb.wrong - ra.wrong || b.predictionScore - a.predictionScore;
+      if (sortBy === "predictDesc") return b.predictionScore - a.predictionScore || rb.wrong - ra.wrong;
+      return (rb.lastAnsweredAt || "").localeCompare(ra.lastAnsweredAt || "");
+    });
+    return list;
+  }
+
+  function renderWeakView() {
+    const list = getFilteredWeakQuestions();
+    const container = $("weakListContainer");
+    if (list.length === 0) {
+      container.innerHTML = `
+        <div class="card center-card">
+          <h3>現在、条件に一致する苦手問題はありません 🎉</h3>
+          <p class="muted-text">複数回ミスした問題や「☆ 苦手登録」した問題がここに自動で蓄積され、Markdownノートとして書き出せます。</p>
+        </div>
+      `;
+      return;
+    }
+
+    container.innerHTML = list.map((q) => {
+      const rec = getRecord(q.id);
+      const years = (q.appearances || []).map((a) => a.code).join(", ");
+      const aiCached = state.aiExplainCache[q.id];
+      return `
+        <div class="weak-card" data-qid="${escapeHtml(q.id)}">
+          <div class="weak-card-head">
+            <div>
+              <div class="weak-meta-row">
+                <span class="tag tag-danger">ミス ${rec.wrong}回 / 解答 ${rec.attempts}回</span>
+                <span class="tag ${rankClass(q.predictionRank)}">2027予測 ${q.predictionRank} (${q.predictionScore}点)</span>
+                <span class="q-cat-chip">${escapeHtml(q.category)}</span>
+                ${rec.bookmarked ? `<span class="tag tag-warn">★ ブックマーク</span>` : ""}
+                ${rec.guessedCorrectCount > 0 ? `<span class="tag tag-warn">勘で正解 ${rec.guessedCorrectCount}回</span>` : ""}
+              </div>
+              <div class="weak-card-title">${escapeHtml(q.title)}</div>
+              <div class="muted-text">${escapeHtml(q.citation || years)} ｜ 正解: <strong>${escapeHtml(q.answer)}</strong>${rec.wrongChoices.length ? ` ｜ 過去の誤答: ${escapeHtml(rec.wrongChoices.join(", "))}` : ""}</div>
+            </div>
+            <div class="action-group">
+              <button class="btn btn-xs btn-outline btn-weak-toggle-detail">問題・解説を見る</button>
+              <button class="btn btn-xs btn-outline btn-weak-unmark">${rec.bookmarked ? "★ 解除" : "☆ 登録"}</button>
+            </div>
+          </div>
+
+          <div class="weak-detail hidden">
+            <div class="q-image-wrap" style="margin-top:10px;">
+              <img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" loading="lazy" />
+            </div>
+            <div class="explanation-body" style="margin:10px 0;">${escapeHtml(aiCached || q.explanation)}</div>
+          </div>
+
+          <div class="memo-section" style="margin-top:10px;padding-top:10px;">
+            <label style="font-size:12px;font-weight:700;color:var(--text-secondary);display:block;margin-bottom:4px;">自分用メモ（Markdown出力に反映）</label>
+            <textarea class="input memo-textarea weak-memo-input" rows="2" placeholder="なぜ間違えたか・覚えるキーワードを記入...">${escapeHtml(rec.memo || "")}</textarea>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    container.querySelectorAll(".weak-card").forEach((card) => {
+      const qid = card.dataset.qid;
+      card.querySelector(".btn-weak-toggle-detail").addEventListener("click", (e) => {
+        const isHidden = card.querySelector(".weak-detail").classList.toggle("hidden");
+        e.target.textContent = isHidden ? "問題・解説を見る" : "閉じる";
+      });
+      card.querySelector(".btn-weak-unmark").addEventListener("click", () => {
+        const rec = getRecord(qid);
+        rec.bookmarked = !rec.bookmarked;
+        saveProgress();
+        renderWeakView();
+        updateHeaderStats();
+      });
+      card.querySelector(".weak-memo-input").addEventListener("input", (e) => {
+        getRecord(qid).memo = e.target.value;
+        saveProgress();
+      });
+    });
+  }
+
+  function generateWeakMarkdown(list) {
+    const incText = $("mdIncText").checked;
+    const incExp = $("mdIncExplanation").checked;
+    const incMemo = $("mdIncMemo").checked;
+    const incImg = $("mdIncImage").checked;
+    const stats = computeGlobalStats();
+    const today = new Date().toISOString().slice(0, 10);
+
+    const lines = [
+      `# プロジェクトマネージャ試験 午前II（科目A-2）苦手問題復習ノート`,
+      "",
+      `- 出力日: ${today}`,
+      `- 対象件数: **${list.length}問**`,
+      `- 全体進捗: 解答率 ${stats.answeredPct.toFixed(1)}%（${stats.answeredUnique}/${stats.total}問） / 通算正答率 ${stats.accuracyPct.toFixed(1)}%`,
+      `- 問題出典: 独立行政法人情報処理推進機構（IPA）公表 プロジェクトマネージャ試験 午前Ⅱ 過去問題（一部トリミング・OCR化）`,
+      "",
+      "## 一覧サマリー",
+      "",
+      "| # | 分野 | テーマ | 過去出題 | 2027予測 | ミス回数 | 正解 |",
+      "|---|---|---|---|---|---|---|",
+    ];
+    list.forEach((q, idx) => {
+      const rec = getRecord(q.id);
+      const years = (q.appearances || []).map((a) => a.code).join(", ");
+      lines.push(`| ${idx + 1} | ${q.category} | ${q.title} | ${years} | ${q.predictionRank} (${q.predictionScore}) | ${rec.wrong}回 | **${q.answer}** |`);
+    });
+    lines.push("", "---", "");
+
+    list.forEach((q, idx) => {
+      const rec = getRecord(q.id);
+      const years = (q.appearances || []).map((a) => a.code).join(", ");
+      lines.push(`## ${idx + 1}. [${q.category}] ${q.title}`, "");
+      lines.push(`- **出典**: ${q.citation || years}`);
+      lines.push(`- **過去出題**: ${years} | **2027年予測**: ランク **${q.predictionRank}**（${q.predictionScore}点）`);
+      lines.push(`- **学習記録**: 解答 ${rec.attempts}回 / 正解 ${rec.correct}回 / **ミス ${rec.wrong}回**${rec.wrongChoices.length ? `（過去の誤答: ${rec.wrongChoices.join(", ")}）` : ""}`);
+      lines.push(`- **IPA公式正解**: **${q.answer}**`, "");
+
+      if (incImg) lines.push(`![${q.title}](${q.imagePath})`, "");
+      if (incText && q.questionText) lines.push("### 問題文（OCR抽出テキスト）", "", "```text", q.questionText, "```", "");
+      if (incExp) {
+        const exp = state.aiExplainCache[q.id] || q.explanation;
+        if (exp) lines.push(state.aiExplainCache[q.id] ? "### AI詳細解説" : "### 解答ガイド", "", exp, "");
+      }
+      if (incMemo && rec.memo && rec.memo.trim()) lines.push("### 自分用メモ", "", `> ${rec.memo.trim().replace(/\n/g, "\n> ")}`, "");
+      lines.push("---", "");
+    });
+    return lines.join("\n");
+  }
+
+  // ================= Browser =================
+  function getFilteredBrowserQuestions() {
+    const query = ($("inpBrowserSearch").value || "").trim().toLowerCase();
+    const catId = $("selBrowserCategory").value;
+    const rank = $("selBrowserRank").value;
+    const status = $("selBrowserStatus").value;
+    const sortBy = $("selBrowserSort").value;
+
+    const list = state.questions.filter((q) => {
+      if (catId !== "all" && q.categoryId !== catId) return false;
+      if (rank !== "all" && q.predictionRank !== rank) return false;
+      const rec = state.progress.records[q.id];
+      if (status === "unanswered" && rec && rec.attempts > 0) return false;
+      if (status === "wrong" && (!rec || rec.lastResult !== "wrong")) return false;
+      if (status === "correct" && (!rec || rec.lastResult !== "correct")) return false;
+      if (status === "weak" && !isWeakQuestion(q, 2, true, true)) return false;
+      if (query) {
+        const hay = [q.id, q.category, q.title, q.questionText, q.citation, ...(q.appearances || []).map((a) => `${a.code} ${a.year} ${a.sessionLabel}`)].join(" ").toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    list.sort((a, b) => {
+      if (sortBy === "predictDesc") return b.predictionScore - a.predictionScore;
+      if (sortBy === "yearDesc") return b.latestYear - a.latestYear || b.predictionScore - a.predictionScore;
+      if (sortBy === "countDesc") return b.appearanceCount - a.appearanceCount || b.predictionScore - a.predictionScore;
+      return a.id.localeCompare(b.id);
+    });
+    return list;
+  }
+
+  function renderBrowserList() {
+    const list = getFilteredBrowserQuestions();
+    $("browserCountLabel").textContent = `${list.length} / ${state.questions.length}件表示`;
+    const container = $("browserList");
+    if (list.length === 0) {
+      container.innerHTML = `<div class="card center-card"><p class="muted-text">条件に一致する問題が見つかりませんでした。</p></div>`;
+      return;
+    }
+
+    container.innerHTML = list.map((q) => {
+      const rec = state.progress.records[q.id];
+      let statusBadge = `<span class="tag tag-c">未解答</span>`;
+      if (rec && rec.attempts > 0) {
+        statusBadge = rec.lastResult === "correct"
+          ? `<span class="tag tag-success">⭕ 正解 (${rec.correct}/${rec.attempts})</span>`
+          : `<span class="tag tag-danger">❌ ミス (${rec.wrong}回)</span>`;
+      }
+      const years = (q.appearances || []).slice(0, 3).map((a) => a.code).join(", ") + (q.appearances.length > 3 ? ` 他${q.appearances.length - 3}` : "");
+      return `
+        <div class="browser-row" data-qid="${escapeHtml(q.id)}">
+          <div class="browser-row-left">
+            <span class="tag ${rankClass(q.predictionRank)}">${q.predictionRank} · ${q.predictionScore}</span>
+            <span class="q-cat-chip">${escapeHtml(q.category)}</span>
+            <span class="browser-row-title">${escapeHtml(q.title)}</span>
+          </div>
+          <div class="browser-row-right">
+            <span class="muted-text">${escapeHtml(years)}</span>
+            ${statusBadge}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    container.querySelectorAll(".browser-row").forEach((row) => row.addEventListener("click", () => openPreviewModal(row.dataset.qid)));
+  }
+
+  // ================= Preview Modal =================
+  function openPreviewModal(qId) {
+    const q = state.questionMap.get(qId);
+    if (!q) return;
+    const rec = getRecord(qId);
+    const years = (q.appearances || []).map((a) => `${a.code}(${a.year})`).join(", ");
+    const aiCached = state.aiExplainCache[q.id];
+
+    $("previewModalTitle").textContent = `[${q.category}] ${q.title}`;
+    $("previewModalBody").innerHTML = `
+      <div class="q-meta-tags" style="margin-bottom:10px;">
+        <div class="q-years">
+          <span class="tag ${rankClass(q.predictionRank)}">2027予測 ${q.predictionRank} (${q.predictionScore}点)</span>
+          <span class="year-pill">${escapeHtml(years)}</span>
+          <span class="tag tag-success">正解: ${escapeHtml(q.answer)}</span>
+        </div>
+        <button class="btn btn-sm btn-primary" id="btnPracticeSingleFromModal">この1問を演習</button>
+      </div>
+      <div class="q-citation-strip">${escapeHtml(q.citation || "")}</div>
+      <div class="q-image-wrap"><img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" /></div>
+      <h4 style="margin:14px 0 6px;">${aiCached ? "AI詳細解説" : "解答ガイド"}</h4>
+      <div class="explanation-body">${escapeHtml(aiCached || q.explanation)}</div>
+      ${rec.memo ? `<h4 style="margin:14px 0 6px;">自分用メモ</h4><p>${escapeHtml(rec.memo)}</p>` : ""}
+    `;
+    $("previewModal").classList.remove("hidden");
+    $("btnPracticeSingleFromModal").addEventListener("click", () => {
+      $("previewModal").classList.add("hidden");
+      launchSession({ queue: [q], modeLabel: "個別復習", timerConfig: { type: "none", totalSec: 0 }, isRetry: false });
+    });
+  }
+
+  // ================= Settings Modal =================
+  function openSettingsModal() {
+    $("selAiProvider").value = state.aiSettings.provider || "gemini";
+    $("inpAiModel").value = state.aiSettings.model || state.serverConfig.defaultModels[state.aiSettings.provider] || "";
+    $("inpAiApiKey").value = state.aiSettings.apiKey || "";
+    $("inpAiBaseUrl").value = state.aiSettings.baseUrl || state.serverConfig.ollamaBaseUrl || "http://localhost:11434/v1";
+    syncAiSettingsVisibility();
+    $("settingsModal").classList.remove("hidden");
+  }
+
+  function syncAiSettingsVisibility() {
+    const p = $("selAiProvider").value;
+    $("grpAiBaseUrl").classList.toggle("hidden", p !== "ollama" && p !== "openai");
+    $("grpAiApiKey").classList.toggle("hidden", p === "ollama");
+    const hasEnv = state.isLocalServer && state.serverConfig.envKeys[p];
+    $("envKeyHint").textContent = hasEnv ? "（ローカル .env に設定済み ✓）" : "";
+    $("inpAiModel").placeholder = state.serverConfig.defaultModels[p] || "";
+  }
+
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function onModeChange() {
+    const mode = $("selMode").value;
+    $("grpCategory").classList.toggle("hidden", mode !== "category");
+    $("grpYear").classList.toggle("hidden", mode !== "year");
+    const isMock = mode === "mock25";
+    $("selCount").disabled = isMock;
+    $("selTimer").disabled = isMock;
+    if (isMock) {
+      $("selCount").value = "25";
+      $("selTimer").value = "session:2400";
+      $("grpCustomTimer").classList.add("hidden");
+    }
+    updateStartButtonLabel();
+  }
+
+  function updateStartButtonLabel() {
+    const mode = $("selMode").value;
+    const count = mode === "mock25" ? 25 : parseInt($("selCount").value, 10) || 10;
+    $("btnStartQuiz").textContent = mode === "mock25" ? "本番模試（25問・40分）をスタート →" : count === 999 ? "該当全問の演習をスタート →" : `${count}問演習をスタート →`;
+  }
+
+  // ================= Event Bindings =================
+  function bindEvents() {
+    document.querySelectorAll(".nav-tab").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+    $("brandHome").addEventListener("click", () => switchView("dashboard"));
+    $("btnTheme").addEventListener("click", toggleTheme);
+    $("btnQuickWeakReview").addEventListener("click", () => switchView("weak"));
+    $("btnGoDashboardFromEmpty").addEventListener("click", () => switchView("dashboard"));
+
+    $("selMode").addEventListener("change", onModeChange);
+    $("selCount").addEventListener("change", updateStartButtonLabel);
+    $("selTimer").addEventListener("change", () => $("grpCustomTimer").classList.toggle("hidden", $("selTimer").value !== "custom"));
+    $("btnStartQuiz").addEventListener("click", startQuizFromDashboard);
+
+    document.querySelectorAll(".conf-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!state.session || state.session.answeredCurrent) return;
+        state.session.currentConfidence = btn.dataset.conf;
+        document.querySelectorAll(".conf-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll(".choice-btn").forEach((btn) => btn.addEventListener("click", () => submitAnswer(btn.dataset.choice)));
+
+    $("btnNextQuestion").addEventListener("click", nextQuestionOrFinish);
+    $("btnPauseTimer").addEventListener("click", () => {
+      if (!state.session) return;
+      state.session.paused = !state.session.paused;
+      updateTimerUI();
+      showToast(state.session.paused ? "タイマーを一時停止しました" : "タイマーを再開しました");
+    });
+    $("btnQuitQuiz").addEventListener("click", () => {
+      if (!state.session) return;
+      if (state.session.results.length > 0 && !confirm("演習を終了してダッシュボードに戻りますか？（これまでの解答は保存されています）")) return;
+      stopTimer(); state.session = null; switchView("dashboard");
+    });
+
+    $("btnToggleBookmark").addEventListener("click", () => {
+      if (!state.session) return;
+      const q = state.session.queue[state.session.index];
+      const rec = getRecord(q.id);
+      rec.bookmarked = !rec.bookmarked;
+      saveProgress();
+      updateBookmarkBtn(rec.bookmarked);
+      updateHeaderStats();
+      showToast(rec.bookmarked ? "苦手問題に登録しました" : "苦手登録を解除しました");
+    });
+
+    $("btnToggleInvert").addEventListener("click", () => {
+      state.forceLightImage = !state.forceLightImage;
+      $("qImageWrap").classList.toggle("force-light", state.forceLightImage);
+      $("btnToggleInvert").textContent = state.forceLightImage ? "ダーク反転に戻す" : "原本白背景";
+    });
+    $("btnToggleOcrText").addEventListener("click", () => {
+      state.showOcrText = !state.showOcrText;
+      $("qOcrText").classList.toggle("hidden", !state.showOcrText);
+      $("btnToggleOcrText").textContent = state.showOcrText ? "抽出テキストを隠す" : "抽出テキスト表示";
+    });
+
+    let memoTimer = null;
+    $("txtQuestionMemo").addEventListener("input", (e) => {
+      if (!state.session) return;
+      getRecord(state.session.queue[state.session.index].id).memo = e.target.value;
+      saveProgress();
+      clearTimeout(memoTimer);
+      memoTimer = setTimeout(() => $("memoSavedBadge").classList.remove("hidden"), 250);
+    });
+
+    $("btnGenerateAiExplain").addEventListener("click", () => generateDetailedAiExplanation(false));
+    $("btnRegenerateAiExplain").addEventListener("click", () => generateDetailedAiExplanation(true));
+
+    $("aiChatForm").addEventListener("submit", (e) => { e.preventDefault(); sendAiQuestion($("inpAiQuestion").value); });
+    document.querySelectorAll("#aiQuickPrompts .chip-btn").forEach((btn) => btn.addEventListener("click", () => sendAiQuestion(btn.dataset.prompt)));
+    $("btnCopyAiPrompt").addEventListener("click", copyExternalAiPrompt);
+
+    $("btnNextSet").addEventListener("click", () => {
+      if (state.session && state.session.originConfig) {
+        const cfg = state.session.originConfig;
+        const { queue, modeLabel } = buildQuestionQueue(cfg);
+        if (queue.length > 0) {
+          launchSession({ queue, modeLabel, timerConfig: state.session.timerConfig, isRetry: false, originConfig: cfg });
+          return;
+        }
+      }
+      startQuizFromDashboard();
+    });
+    $("btnBackDashboard").addEventListener("click", () => switchView("dashboard"));
+
+    ["selWeakThreshold", "selWeakCategory", "selWeakSort", "chkIncludeBookmarked", "chkIncludeGuess"].forEach((id) => $(id).addEventListener("change", renderWeakView));
+    $("btnPracticeWeak").addEventListener("click", () => {
+      const list = getFilteredWeakQuestions();
+      if (list.length === 0) return showToast("演習対象の苦手問題がありません。");
+      launchSession({ queue: list.slice(0, 10), modeLabel: "苦手問題集中復習", timerConfig: { type: "none", totalSec: 0 }, isRetry: false });
+    });
+    $("btnCopyMarkdown").addEventListener("click", () => {
+      const list = getFilteredWeakQuestions();
+      if (list.length === 0) return showToast("出力対象の苦手問題がありません。");
+      navigator.clipboard.writeText(generateWeakMarkdown(list)).then(
+        () => showToast(`苦手問題 ${list.length}問のMarkdownをコピーしました！`),
+        () => showToast("クリップボードへのコピーに失敗しました。")
+      );
+    });
+    $("btnDownloadMarkdown").addEventListener("click", () => {
+      const list = getFilteredWeakQuestions();
+      if (list.length === 0) return showToast("出力対象の苦手問題がありません。");
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      downloadFile(`pm_a2_weak_questions_${stamp}.md`, generateWeakMarkdown(list), "text/markdown;charset=utf-8");
+      showToast(`pm_a2_weak_questions_${stamp}.md をダウンロードしました！`);
+    });
+
+    ["inpBrowserSearch", "selBrowserCategory", "selBrowserRank", "selBrowserStatus", "selBrowserSort"].forEach((id) => {
+      $(id).addEventListener(id === "inpBrowserSearch" ? "input" : "change", renderBrowserList);
+    });
+    $("btnPracticeFiltered").addEventListener("click", () => {
+      const list = getFilteredBrowserQuestions();
+      if (list.length === 0) return showToast("絞り込み結果が0件です。");
+      launchSession({ queue: list.slice(0, 10), modeLabel: "絞り込み演習", timerConfig: { type: "none", totalSec: 0 }, isRetry: false });
+    });
+
+    $("btnSettings").addEventListener("click", openSettingsModal);
+    $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
+    $("settingsModal").addEventListener("click", (e) => { if (e.target === $("settingsModal")) $("settingsModal").classList.add("hidden"); });
+    $("selAiProvider").addEventListener("change", () => {
+      $("inpAiModel").value = state.serverConfig.defaultModels[$("selAiProvider").value] || "";
+      syncAiSettingsVisibility();
+    });
+    $("btnSaveAiSettings").addEventListener("click", () => {
+      const p = $("selAiProvider").value;
+      state.aiSettings = {
+        provider: p,
+        model: ($("inpAiModel").value || "").trim() || state.serverConfig.defaultModels[p] || "",
+        apiKey: ($("inpAiApiKey").value || "").trim(),
+        baseUrl: ($("inpAiBaseUrl").value || "").trim() || "http://localhost:11434/v1",
+      };
+      saveAiSettings();
+      updateAiStatusPill();
+      showToast("AI設定を保存しました！");
+    });
+
+    $("inpLoadQuestionsJson").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        loadDatasetObject(JSON.parse(await file.text()), file.name);
+        renderDashboard();
+        showToast(`${file.name}（${state.questions.length}問）を読み込みました！`);
+      } catch (err) {
+        showToast(`JSON読み込み失敗: ${err.message}`);
+      }
+      e.target.value = "";
+    });
+    $("btnDownloadQuestionsJson").addEventListener("click", () => {
+      if (!state.dataset) return;
+      downloadFile("questions.json", JSON.stringify(state.dataset, null, 2), "application/json;charset=utf-8");
+      showToast("questions.json をダウンロードしました！");
+    });
+    $("btnExportProgress").addEventListener("click", () => {
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      downloadFile(`pm_a2_progress_${stamp}.json`, JSON.stringify(state.progress, null, 2), "application/json;charset=utf-8");
+      showToast("学習進捗をJSONバックアップしました！");
+    });
+    $("inpImportProgress").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (!parsed || typeof parsed.records !== "object") throw new Error("進捗JSON形式が不正です。");
+        state.progress = { version: 1, records: parsed.records, sessions: parsed.sessions || [] };
+        saveProgress();
+        renderDashboard();
+        updateHeaderStats();
+        showToast("学習進捗を復元しました！");
+      } catch (err) {
+        showToast(`復元エラー: ${err.message}`);
+      }
+      e.target.value = "";
+    });
+    $("btnResetProgress").addEventListener("click", () => {
+      if (!confirm("すべての学習進捗・苦手登録・メモを初期化しますか？")) return;
+      state.progress = defaultProgress();
+      saveProgress();
+      renderDashboard();
+      updateHeaderStats();
+      showToast("学習進捗を初期化しました。");
+    });
+
+    $("btnClosePreview").addEventListener("click", () => $("previewModal").classList.add("hidden"));
+    $("previewModal").addEventListener("click", (e) => { if (e.target === $("previewModal")) $("previewModal").classList.add("hidden"); });
+
+    document.addEventListener("keydown", (e) => {
+      if (state.currentView !== "quiz" || !state.session || state.session.finished) return;
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (!$("settingsModal").classList.contains("hidden") || !$("previewModal").classList.contains("hidden")) return;
+      if (!state.session.answeredCurrent) {
+        const map = { "1": "ア", a: "ア", "2": "イ", i: "イ", "3": "ウ", u: "ウ", "4": "エ", e: "エ" };
+        if (map[e.key.toLowerCase()]) { e.preventDefault(); submitAnswer(map[e.key.toLowerCase()]); }
+      } else if (e.key === "Enter") {
+        e.preventDefault(); nextQuestionOrFinish();
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();
