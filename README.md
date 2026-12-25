@@ -30,13 +30,17 @@
 
 ## 使い方
 
-### 1. GitHub Pages で公開する（おすすめ）
-1. このフォルダの中身をそのまま GitHub リポジトリに push します。
-2. リポジトリの **Settings → Pages → Build and deployment** で、Source を `Deploy from a branch`、Branch を `main` / `/ (root)` に設定して保存します。
-3. 数分で `https://<username>.github.io/<repo>/` から誰でもすぐ利用できるようになります。
+### 1. ブラウザからすぐ使う（インストール不要・おすすめ）
+公開ページ（GitHub Pages）を開くだけで、PC・スマートフォンからそのまま演習を始められます。
 
-### 2. ローカルPCで起動する
+- **公開URL**: https://hayato-watanabe.github.io/ipa-pm-a2-drill/
+- 学習進捗・苦手登録・メモはすべてお使いのブラウザ（`localStorage`）に自動保存されます。
+- AI詳細解説・AI講師チャットを使う場合は、画面右上の **「⚙️ 設定」** からご自身の Google Gemini API キーを入力してください（キーはお使いのブラウザ内のみに保存されます）。APIキーなしでも「プロンプトコピー」で手元のAIサービスへ質問できます。
+
+### 2. ローカルPCで起動する（オフライン利用 / OpenAI・Claude・Ollama利用時）
 ```bash
+git clone https://github.com/hayato-watanabe/ipa-pm-a2-drill.git
+cd ipa-pm-a2-drill
 ./start.sh
 # または
 python3 server.py --port 8765
@@ -47,9 +51,15 @@ AIチャットを `.env` で設定する場合は `.env.example` を `.env` に�
 
 ---
 
-## データセットの再生成（任意）
+## フォークして公開・カスタマイズしたい方向け
 
-IPA公式サイトからダウンロードしたプロジェクトマネージャ試験 午前Ⅱ 問題PDF（`2016h28h_pm_am2_qs.pdf` 〜 `2025r07a_pm_am2_qs.pdf`）を任意のフォルダに配置し、以下を実行することで `data/questions.json` と `data/images/*.png` を再現生成できます（要 `poppler` (`pdftoppm`) と `tesseract` (`jpn+eng`)）。
+### GitHub Pages での公開手順
+1. このリポジトリを Fork（またはクローンして新規リポジトリへ push）します。
+2. リポジトリの **Settings → Pages → Build and deployment** で、Source を `Deploy from a branch`、Branch を `main` / `/ (root)` に設定して保存します。
+
+### データセットの再生成（任意）
+
+[IPA 公式サイト「過去問題」ページ](https://www.ipa.go.jp/shiken/mondai.html) からダウンロードしたプロジェクトマネージャ試験 午前Ⅱ 問題PDF（`2016h28h_pm_am2_qs.pdf` 〜 `2025r07a_pm_am2_qs.pdf`）を任意のフォルダに配置し、以下を実行することで `data/questions.json` と `data/images/*.png` を再現生成できます（要 `poppler` (`pdftoppm`) と `tesseract` (`jpn+eng`)）。
 
 ```bash
 python3 scripts/build_ipa_dataset.py --ipa-dir ./ipa_pdfs
@@ -60,7 +70,7 @@ python3 scripts/build_ipa_dataset.py --ipa-dir ./ipa_pdfs
 ## 出典・著作権・ライセンスについて
 
 - **過去問題データ（`data/questions.json`, `data/images/*.png`）**
-  - **出典**：独立行政法人情報処理推進機構（IPA）公表 プロジェクトマネージャ試験 午前Ⅱ 過去問題（平成28年度〜令和7年度）
+  - **出典**：[独立行政法人情報処理推進機構（IPA） 情報処理技術者試験 過去問題](https://www.ipa.go.jp/shiken/mondai.html)（プロジェクトマネージャ試験 午前Ⅱ 平成28年度〜令和7年度）
   - **改変の明記**：学習ツールでの表示・検索・AI質問対応のため、IPA公表PDFからの1問単位のトリミング切り出しおよびOCRによるテキスト化（一部改変）を行っています。
   - 過去問題の著作権はIPAに帰属します。IPAの利用方針に基づき、出典および改変内容を明記のうえ教育・学習目的で利用しています。
 - **ソフトウェア本体（`index.html`, `styles.css`, `app.js`, `server.py`, `scripts/` 等）**
