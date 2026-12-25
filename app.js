@@ -20,9 +20,9 @@
     serverConfig: {
       envKeys: { gemini: false, openai: false, anthropic: false, ollama: false },
       defaultModels: {
-        gemini: "gemini-2.5-flash",
-        openai: "gpt-4o-mini",
-        anthropic: "claude-3-5-haiku-latest",
+        gemini: "gemini-helium",
+        openai: "gpt-6-luna",
+        anthropic: "claude-sonnet-5-6",
         ollama: "gemma3",
       },
       ollamaBaseUrl: "http://localhost:11434/v1",
@@ -62,12 +62,24 @@
     }
   }
 
+  const LEGACY_MODEL_MIGRATION = {
+    "gemini-2.5-flash": "gemini-helium",
+    "gpt-4o-mini": "gpt-6-luna",
+    "claude-3-5-haiku-latest": "claude-sonnet-5-6",
+  };
+
   function loadAiSettings() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.AI);
-      if (raw) return JSON.parse(raw);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && LEGACY_MODEL_MIGRATION[parsed.model]) {
+          parsed.model = LEGACY_MODEL_MIGRATION[parsed.model];
+        }
+        return parsed;
+      }
     } catch {}
-    return { provider: "gemini", model: "gemini-2.5-flash", apiKey: "", baseUrl: "http://localhost:11434/v1" };
+    return { provider: "gemini", model: "gemini-helium", apiKey: "", baseUrl: "http://localhost:11434/v1" };
   }
 
   function saveAiSettings() {
@@ -911,7 +923,7 @@
   async function requestAiCompletion(q, userChoice, messages) {
     const p = state.aiSettings.provider;
     const apiKey = (state.aiSettings.apiKey || "").trim();
-    const model = (state.aiSettings.model || "").trim() || state.serverConfig.defaultModels[p] || "gemini-2.5-flash";
+    const model = (state.aiSettings.model || "").trim() || state.serverConfig.defaultModels[p] || "gemini-helium";
 
     if (state.isLocalServer) {
       const res = await fetch("./api/ai-chat", {
@@ -1349,6 +1361,13 @@
     $("settingsModal").classList.remove("hidden");
   }
 
+  const MODEL_SUGGESTIONS = {
+    gemini: ["gemini-helium", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"],
+    openai: ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-5-mini"],
+    anthropic: ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
+    ollama: ["gemma3", "qwen3", "llama4"],
+  };
+
   function syncAiSettingsVisibility() {
     const p = $("selAiProvider").value;
     $("grpAiBaseUrl").classList.toggle("hidden", p !== "ollama" && p !== "openai");
@@ -1356,6 +1375,10 @@
     const hasEnv = state.isLocalServer && state.serverConfig.envKeys[p];
     $("envKeyHint").textContent = hasEnv ? "（ローカル .env に設定済み ✓）" : "";
     $("inpAiModel").placeholder = state.serverConfig.defaultModels[p] || "";
+    const dl = $("aiModelSuggestions");
+    if (dl) {
+      dl.innerHTML = (MODEL_SUGGESTIONS[p] || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+    }
   }
 
   function downloadFile(filename, content, mimeType) {

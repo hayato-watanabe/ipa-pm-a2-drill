@@ -56,7 +56,7 @@ def build_system_prompt(question: dict, user_answer: str) -> str:
 
 
 def call_gemini(api_key: str, model: str, system_prompt: str, messages: list) -> str:
-    model = model or "gemini-2.5-flash"
+    model = model or "gemini-helium"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
     contents = []
     for m in messages:
@@ -103,7 +103,7 @@ def call_openai_compat(api_key: str, model: str, base_url: str, system_prompt: s
 
 
 def call_anthropic(api_key: str, model: str, system_prompt: str, messages: list) -> str:
-    model = model or "claude-3-5-haiku-latest"
+    model = model or "claude-sonnet-5-6"
     url = "https://api.anthropic.com/v1/messages"
     chat_msgs = [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages]
     payload = {"model": model, "max_tokens": 1600, "system": system_prompt, "messages": chat_msgs}
@@ -167,9 +167,9 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
                     "ollama": True,
                 },
                 "defaultModels": {
-                    "gemini": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
-                    "openai": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                    "anthropic": os.environ.get("ANTHROPIC_MODEL", "claude-3-5-haiku-latest"),
+                    "gemini": os.environ.get("GEMINI_MODEL", "gemini-helium"),
+                    "openai": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
+                    "anthropic": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
                     "ollama": os.environ.get("OLLAMA_MODEL", "gemma3"),
                 },
                 "ollamaBaseUrl": os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
@@ -237,11 +237,11 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
         system_prompt = build_system_prompt(question, user_answer)
         try:
             if provider == "gemini":
-                reply = call_gemini(api_key, model or "gemini-2.5-flash", system_prompt, messages)
+                reply = call_gemini(api_key, model or "gemini-helium", system_prompt, messages)
             elif provider == "openai":
-                reply = call_openai_compat(api_key, model or "gpt-4o-mini", base_url or "https://api.openai.com/v1", system_prompt, messages)
+                reply = call_openai_compat(api_key, model or "gpt-6-luna", base_url or "https://api.openai.com/v1", system_prompt, messages)
             elif provider == "anthropic":
-                reply = call_anthropic(api_key, model or "claude-3-5-haiku-latest", system_prompt, messages)
+                reply = call_anthropic(api_key, model or "claude-sonnet-5-6", system_prompt, messages)
             elif provider == "ollama":
                 reply = call_openai_compat(api_key, model or "gemma3", base_url or "http://localhost:11434/v1", system_prompt, messages)
             else:
