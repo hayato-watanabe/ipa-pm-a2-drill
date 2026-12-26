@@ -1165,11 +1165,10 @@
     $("resultIcon").textContent = isCorrect ? "⭕" : "❌";
     if (isCorrect) {
       $("resultTitle").textContent = conf === "guess" ? "正解！（勘で解答 → 要復習に記録）" : "正解！";
-      $("resultSub").textContent = `IPA公式正解は「${q.answer}」（所要時間 ${elapsedSec}秒）`;
+      $("resultSub").textContent = `IPA公式正解は「${q.answer}」です`;
     } else {
       $("resultTitle").textContent = timedOut ? "時間切れ（不正解）" : `不正解（あなた：${choice} → 正解：${q.answer}）`;
-      const weakNotice = rec.wrong >= 2 ? ` ／ 累計${rec.wrong}回ミス（苦手問題に登録されました）` : " ／ 後から再出題キューに追加しました";
-      $("resultSub").textContent = `所要時間 ${elapsedSec}秒${weakNotice}`;
+      $("resultSub").textContent = rec.wrong >= 2 ? `累計${rec.wrong}回ミス（苦手問題に登録されました）` : "後から再出題キューに追加しました";
     }
 
     const isLast = sess.index + 1 >= sess.queue.length;
@@ -1232,7 +1231,6 @@
 
     $("sumAccuracy").textContent = `${pct.toFixed(0)}%`;
     $("sumFraction").textContent = `${correctCount} / ${total}`;
-    $("sumAvgTime").textContent = `${avgSec}秒`;
     $("sumMistakes").textContent = `${missedOrGuess.length}問`;
 
     const retryBtn = $("btnRetryMissed");
@@ -1264,7 +1262,6 @@
           </div>
           <div class="browser-row-right">
             <span class="tag ${rankClass(r.question.predictionRank)}">${escapeHtml(formatRankLabel(r.question.predictionRank, false))}</span>
-            <span class="muted-text">${r.elapsedSec}秒</span>
           </div>
         </div>
       `;
