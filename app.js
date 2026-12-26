@@ -36,8 +36,11 @@
     aiConversation: [],
     aiBusy: false,
     forceLightImage: false,
-    showOcrText: false,
+    showOriginalImage: false,
   };
+
+  const CHOICES_ORDER = ["ア", "イ", "ウ", "エ"];
+  const CHOICE_SHORTCUTS = { ア: "1 / A", イ: "2 / I", ウ: "3 / U", エ: "4 / E" };
 
   function defaultProgress() {
     return { version: 1, records: {}, sessions: [] };
@@ -175,6 +178,274 @@
 
   function assetUrl(relPath) {
     return relPath.startsWith("./") || relPath.startsWith("/") ? relPath : `./${relPath}`;
+  }
+
+  function hasStructuredContent(q) {
+    return Boolean(
+      q &&
+      q.stem &&
+      Array.isArray(q.blocks) &&
+      q.blocks.length > 0 &&
+      q.choices &&
+      q.choiceLayout &&
+      q.choiceLayout !== "none"
+    );
+  }
+
+  function sanitizeTableHtml(rawHtml, markChoiceRows = false) {
+    if (!rawHtml) return "";
+    const doc = new DOMParser().parseFromString(String(rawHtml), "text/html");
+    const allowedTags = new Set(["TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "BR"]);
+
+    function cleanNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.nodeValue || "");
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const tag = node.tagName.toUpperCase();
+      const inner = Array.from(node.childNodes).map(cleanNode).join("");
+      if (!allowedTags.has(tag)) return inner;
+      if (tag === "BR") return "<br>";
+
+      let attrs = "";
+      if (tag === "TH" || tag === "TD") {
+        for (const attr of ["rowspan", "colspan"]) {
+          const val = node.getAttribute(attr);
+          if (val && /^\d{1,2}$/.test(val.trim())) attrs += ` ${attr}="${val.trim()}"`;
+        }
+      } else if (tag === "TR" && markChoiceRows) {
+        const firstCell = node.querySelector("td, th");
+        const firstTxt = (firstCell?.textContent || "").trim();
+        if (CHOICES_ORDER.includes(firstTxt)) attrs += ` data-choice-row="${firstTxt}"`;
+      }
+      const low = tag.toLowerCase();
+      return `<${low}${attrs}>${inner}</${low}>`;
+    }
+
+    const tbl = doc.querySelector("table");
+    return tbl ? cleanNode(tbl) : escapeHtml(rawHtml);
+  }
+
+  function htmlTableToMarkdown(rawHtml) {
+    if (!rawHtml) return "";
+    const doc = new DOMParser().parseFromString(String(rawHtml), "text/html");
+    const trs = Array.from(doc.querySelectorAll("tr"));
+    if (!trs.length) return "";
+    const rows = trs
+      .map((tr) =>
+        Array.from(tr.querySelectorAll("th, td")).map((c) =>
+          (c.textContent || "").replace(/\s+/g, " ").trim().replace(/\|/g, "｜")
+        )
+      )
+      .filter((r) => r.length > 0);
+    if (!rows.length) return "";
+    const colCount = Math.max(...rows.map((r) => r.length));
+    const padRow = (r) => {
+      const copy = [...r];
+      while (copy.length < colCount) copy.push("");
+      return `| ${copy.join(" | ")} |`;
+    };
+    const out = [padRow(rows[0]), `| ${Array(colCount).fill("---").join(" | ")} |`];
+    for (let i = 1; i < rows.length; i++) out.push(padRow(rows[i]));
+    return out.join("\n");
+  }
+
+  function extractBraceArg(str, startIdx) {
+    if (str[startIdx] !== "{") return null;
+    let depth = 0;
+    for (let i = startIdx; i < str.length; i++) {
+      if (str[i] === "{" && str[i - 1] !== "\\") depth++;
+      else if (str[i] === "}" && str[i - 1] !== "\\") {
+        depth--;
+        if (depth === 0) return { content: str.slice(startIdx + 1, i), nextIdx: i + 1 };
+      }
+    }
+    return null;
+  }
+
+  function latexToHtml(tex) {
+    const s = String(tex ?? "").trim();
+    let out = "";
+    let i = 0;
+    while (i < s.length) {
+      if (s.startsWith("\\frac", i)) {
+        let p = i + 5;
+        while (p < s.length && /\s/.test(s[p])) p++;
+        const num = extractBraceArg(s, p);
+        if (num) {
+          p = num.nextIdx;
+          while (p < s.length && /\s/.test(s[p])) p++;
+          const den = extractBraceArg(s, p);
+          if (den) {
+            out += `<span class="math-frac"><span class="math-num">${latexToHtml(num.content)}</span><span class="math-den">${latexToHtml(den.content)}</span></span>`;
+            i = den.nextIdx;
+            continue;
+          }
+        }
+      }
+      if (s.startsWith("\\text", i)) {
+        let p = i + 5;
+        while (p < s.length && /\s/.test(s[p])) p++;
+        const arg = extractBraceArg(s, p);
+        if (arg) {
+          out += escapeHtml(arg.content);
+          i = arg.nextIdx;
+          continue;
+        }
+      }
+      if (s.startsWith("\\bar", i)) {
+        let p = i + 4;
+        while (p < s.length && /\s/.test(s[p])) p++;
+        const arg = extractBraceArg(s, p);
+        if (arg) {
+          out += `<span class="math-overbar">${latexToHtml(arg.content)}</span>`;
+          i = arg.nextIdx;
+          continue;
+        }
+      }
+      if (s[i] === "^" || s[i] === "_") {
+        const tag = s[i] === "^" ? "sup" : "sub";
+        let p = i + 1;
+        while (p < s.length && /\s/.test(s[p])) p++;
+        const arg = extractBraceArg(s, p);
+        if (arg) {
+          out += `<${tag}>${latexToHtml(arg.content)}</${tag}>`;
+          i = arg.nextIdx;
+          continue;
+        } else if (p < s.length) {
+          out += `<${tag}>${escapeHtml(s[p])}</${tag}>`;
+          i = p + 1;
+          continue;
+        }
+      }
+      const cmdMatch = s.slice(i).match(/^\\(times|div|le|leq|ge|geq|cdot|pm|quad|qquad|log)\b/);
+      if (cmdMatch) {
+        const symMap = {
+          times: "×", div: "÷", le: "≦", leq: "≦", ge: "≧", geq: "≧",
+          cdot: "・", pm: "±", quad: "&emsp;", qquad: "&emsp;&emsp;", log: "log",
+        };
+        out += symMap[cmdMatch[1]] || cmdMatch[1];
+        i += cmdMatch[0].length;
+        continue;
+      }
+      if (s[i] === "{" || s[i] === "}") { i++; continue; }
+      out += escapeHtml(s[i]);
+      i++;
+    }
+    return out;
+  }
+
+  function renderTextWithMath(text) {
+    const raw = String(text ?? "");
+    if (!raw) return "";
+    const tokenRe = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\\\([\s\S]+?\\\))/g;
+    let last = 0;
+    let html = "";
+    let m;
+    while ((m = tokenRe.exec(raw)) !== null) {
+      if (m.index > last) html += escapeHtml(raw.slice(last, m.index)).replace(/\n/g, "<br>");
+      const tok = m[0];
+      if (tok.startsWith("$$")) html += `<div class="math-block"><span class="math-expr">${latexToHtml(tok.slice(2, -2))}</span></div>`;
+      else if (tok.startsWith("\\(")) html += `<span class="math-expr">${latexToHtml(tok.slice(2, -2))}</span>`;
+      else html += `<span class="math-expr">${latexToHtml(tok.slice(1, -1))}</span>`;
+      last = tokenRe.lastIndex;
+    }
+    if (last < raw.length) html += escapeHtml(raw.slice(last)).replace(/\n/g, "<br>");
+    return html;
+  }
+
+  function renderStemParagraphsHtml(text) {
+    const lines = String(text ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return "";
+    return `<div class="q-stem-block">${lines.map((ln) => `<p>${renderTextWithMath(ln)}</p>`).join("")}</div>`;
+  }
+
+  function buildStructuredBlocksHtml(q, interactiveChoiceTable = false) {
+    const blocks = Array.isArray(q.blocks) && q.blocks.length
+      ? q.blocks
+      : [
+          { type: "stem" },
+          ...(q.figures || []).map((_, i) => ({ type: "figure", index: i })),
+          ...(q.tables || []).map((_, i) => ({ type: "table", index: i })),
+          { type: "choices" },
+        ];
+    const forceCls = state.forceLightImage ? " force-light" : "";
+    const parts = [];
+    for (const blk of blocks) {
+      if (blk.type === "stem") {
+        const segText = blk.text !== undefined ? blk.text : q.stem;
+        if (segText) parts.push(renderStemParagraphsHtml(segText));
+      } else if (blk.type === "figure") {
+        const fig = (q.figures || [])[blk.index];
+        if (fig && fig.path) {
+          parts.push(`<figure class="q-figure-wrap${forceCls}"><img src="${escapeHtml(assetUrl(fig.path))}" alt="図${blk.index + 1}" loading="lazy" /></figure>`);
+        }
+      } else if (blk.type === "table") {
+        const tbl = (q.tables || [])[blk.index];
+        if (tbl && tbl.html) {
+          parts.push(`<div class="q-table-wrap">${sanitizeTableHtml(tbl.html, false)}</div>`);
+        }
+      } else if (blk.type === "choices") {
+        if (q.choiceLayout === "table" && q.choiceTableHtml) {
+          parts.push(`<div class="q-table-wrap q-choice-table">${sanitizeTableHtml(q.choiceTableHtml, interactiveChoiceTable)}</div>`);
+        }
+      }
+    }
+    return parts.join("");
+  }
+
+  function buildReadOnlyQuestionHtml(q) {
+    if (!hasStructuredContent(q)) {
+      return `<div class="q-image-wrap${state.forceLightImage ? " force-light" : ""}"><img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" loading="lazy" /></div>`;
+    }
+    const forceCls = state.forceLightImage ? " force-light" : "";
+    let choicesHtml = "";
+    if (q.choiceLayout === "figure_grid" && q.choiceFigures) {
+      choicesHtml =
+        `<div class="preview-choices-list grid-2">` +
+        CHOICES_ORDER.map((c) => {
+          const fig = q.choiceFigures[c];
+          const ansCls = c === q.answer ? " is-answer" : "";
+          return `<div class="preview-choice-item${ansCls}" style="flex-direction:column;">
+            <span class="preview-choice-key">${c}${c === q.answer ? "（正解）" : ""}</span>
+            ${fig ? `<div class="choice-fig-box${forceCls}" style="width:100%;"><img src="${escapeHtml(assetUrl(fig.path))}" alt="選択肢${c}" loading="lazy" /></div>` : ""}
+          </div>`;
+        }).join("") +
+        `</div>`;
+    } else if (q.choiceLayout === "table_grid" && q.choiceTables) {
+      choicesHtml =
+        `<div class="preview-choices-list grid-2">` +
+        CHOICES_ORDER.map((c) => {
+          const ansCls = c === q.answer ? " is-answer" : "";
+          return `<div class="preview-choice-item${ansCls}" style="flex-direction:column;">
+            <span class="preview-choice-key">${c}${c === q.answer ? "（正解）" : ""}</span>
+            <div class="choice-mini-table" style="width:100%;">${sanitizeTableHtml(q.choiceTables[c], false)}</div>
+          </div>`;
+        }).join("") +
+        `</div>`;
+    } else if (q.choiceLayout !== "table" && q.choices) {
+      choicesHtml =
+        `<div class="preview-choices-list">` +
+        CHOICES_ORDER.map((c) => {
+          const ansCls = c === q.answer ? " is-answer" : "";
+          return `<div class="preview-choice-item${ansCls}">
+            <span class="preview-choice-key">${c}</span>
+            <div class="choice-content">${renderTextWithMath(q.choices[c] || "")}</div>
+          </div>`;
+        }).join("") +
+        `</div>`;
+    }
+
+    return `
+      <div class="q-structured-body" style="margin-bottom:10px;">
+        ${buildStructuredBlocksHtml(q, false)}
+        ${choicesHtml}
+      </div>
+      <details style="margin-bottom:10px;">
+        <summary class="muted-text" style="cursor:pointer;user-select:none;">📄 原本画像を確認する</summary>
+        <div class="q-image-wrap${forceCls}" style="margin-top:8px;">
+          <img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" loading="lazy" />
+        </div>
+      </details>
+    `;
   }
 
   // ================= Theme =================
@@ -715,17 +986,137 @@
     }
 
     $("qIdLabel").textContent = `ID: ${q.id}（${q.group}）`;
+    state.showOriginalImage = !hasStructuredContent(q);
+
+    document.querySelectorAll(".conf-btn").forEach((b) => { b.classList.toggle("active", b.dataset.conf === "high"); b.disabled = false; });
+    renderQuestionMediaAndChoices(q);
+    $("answerFeedbackPanel").classList.add("hidden");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function applyForceLightClass() {
+    document.querySelectorAll(".q-image-wrap, .q-figure-wrap, .choice-fig-box").forEach((el) => {
+      el.classList.toggle("force-light", state.forceLightImage);
+    });
+    $("btnToggleInvert").textContent = state.forceLightImage ? "ダーク反転に戻す" : "原本白背景";
+  }
+
+  function highlightAnsweredState(q, chosenChoice, isCorrect) {
+    document.querySelectorAll("#choicesGrid .choice-btn").forEach((btn) => {
+      btn.disabled = true;
+      btn.classList.remove("correct", "wrong");
+      const c = btn.dataset.choice;
+      if (c === q.answer) btn.classList.add("correct");
+      else if (c === chosenChoice && !isCorrect) btn.classList.add("wrong");
+    });
+    document.querySelectorAll("#qStructuredBody tr[data-choice-row]").forEach((tr) => {
+      tr.classList.remove("correct", "wrong");
+      const c = tr.dataset.choiceRow;
+      if (c === q.answer) tr.classList.add("correct");
+      else if (c === chosenChoice && !isCorrect) tr.classList.add("wrong");
+    });
+  }
+
+  function renderQuestionMediaAndChoices(q) {
+    const sess = state.session;
+    const canStruct = hasStructuredContent(q);
+    const useOrig = state.showOriginalImage || !canStruct;
+
+    const toggleBtn = $("btnToggleOrigImage");
+    toggleBtn.disabled = !canStruct;
+    toggleBtn.textContent = useOrig ? "✨ 構造化表示に戻す" : "📄 原本画像で表示";
+
+    const structEl = $("qStructuredBody");
+    const imgWrap = $("qImageWrap");
     const img = $("qImage");
     img.src = assetUrl(q.imagePath);
     img.alt = q.citation || q.title;
-    $("qImageWrap").classList.toggle("force-light", state.forceLightImage);
-    $("qOcrText").textContent = q.questionText || "(テキストなし)";
-    $("qOcrText").classList.toggle("hidden", !state.showOcrText);
 
-    document.querySelectorAll(".conf-btn").forEach((b) => { b.classList.toggle("active", b.dataset.conf === "high"); b.disabled = false; });
-    document.querySelectorAll(".choice-btn").forEach((b) => { b.disabled = false; b.classList.remove("correct", "wrong"); });
-    $("answerFeedbackPanel").classList.add("hidden");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    const grid = $("choicesGrid");
+    grid.className = "choices-grid";
+
+    if (useOrig) {
+      structEl.classList.add("hidden");
+      structEl.innerHTML = "";
+      imgWrap.classList.remove("hidden");
+      grid.innerHTML = CHOICES_ORDER.map(
+        (c) => `<button class="choice-btn" data-choice="${c}"><span class="choice-key">${c}</span><span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span></button>`
+      ).join("");
+    } else {
+      imgWrap.classList.add("hidden");
+      structEl.innerHTML = buildStructuredBlocksHtml(q, true);
+      structEl.classList.remove("hidden");
+
+      structEl.querySelectorAll("tr[data-choice-row]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          if (state.session && !state.session.answeredCurrent) submitAnswer(tr.dataset.choiceRow);
+        });
+      });
+
+      const layout = q.choiceLayout;
+      const forceCls = state.forceLightImage ? " force-light" : "";
+
+      if (layout === "figure_grid" && q.choiceFigures) {
+        grid.classList.add("layout-grid2", "layout-figgrid");
+        grid.innerHTML = CHOICES_ORDER.map((c) => {
+          const fig = q.choiceFigures[c];
+          return `
+            <button class="choice-btn" data-choice="${c}">
+              <span class="choice-badge-col">
+                <span class="choice-key">${c}</span>
+                <span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span>
+              </span>
+              ${fig ? `<span class="choice-fig-box${forceCls}"><img src="${escapeHtml(assetUrl(fig.path))}" alt="選択肢${c}" /></span>` : ""}
+            </button>
+          `;
+        }).join("");
+      } else if (layout === "table_grid" && q.choiceTables) {
+        grid.classList.add("layout-grid2", "layout-figgrid");
+        grid.innerHTML = CHOICES_ORDER.map((c) => `
+          <button class="choice-btn" data-choice="${c}">
+            <span class="choice-badge-col">
+              <span class="choice-key">${c}</span>
+              <span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span>
+            </span>
+            <span class="choice-mini-table">${sanitizeTableHtml(q.choiceTables[c], false)}</span>
+          </button>
+        `).join("");
+      } else if (layout === "table") {
+        grid.innerHTML = CHOICES_ORDER.map(
+          (c) => `<button class="choice-btn" data-choice="${c}"><span class="choice-key">${c}</span><span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span></button>`
+        ).join("");
+      } else if (layout === "inline") {
+        grid.innerHTML = CHOICES_ORDER.map(
+          (c) => `<button class="choice-btn" data-choice="${c}"><span class="choice-key">${c}</span><span class="choice-content">${renderTextWithMath(q.choices[c] || "")}</span><span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span></button>`
+        ).join("");
+      } else {
+        const vals = CHOICES_ORDER.map((c) => String(q.choices?.[c] || ""));
+        const isShortGrid = vals.every((v) => v.length > 0 && v.length <= 22 && !v.includes("\n") && !v.includes("\\frac"));
+        grid.classList.add(isShortGrid ? "layout-grid2" : "layout-list");
+        grid.innerHTML = CHOICES_ORDER.map(
+          (c) => `
+            <button class="choice-btn" data-choice="${c}">
+              <span class="choice-badge-col">
+                <span class="choice-key">${c}</span>
+                <span class="choice-shortcut">${CHOICE_SHORTCUTS[c]}</span>
+              </span>
+              <span class="choice-content">${renderTextWithMath(q.choices?.[c] || "")}</span>
+            </button>
+          `
+        ).join("");
+      }
+    }
+
+    grid.querySelectorAll(".choice-btn").forEach((btn) => {
+      btn.addEventListener("click", () => submitAnswer(btn.dataset.choice));
+    });
+
+    applyForceLightClass();
+
+    if (sess && sess.answeredCurrent && sess.results.length > 0) {
+      const last = sess.results[sess.results.length - 1];
+      if (last && last.question.id === q.id) highlightAnsweredState(q, last.choice, last.correct);
+    }
   }
 
   function updateBookmarkBtn(bookmarked) {
@@ -766,12 +1157,7 @@
 
     sess.results.push({ question: q, choice: timedOut ? "時間切れ" : choice, correct: isCorrect, confidence: conf, elapsedSec, timedOut });
 
-    document.querySelectorAll(".choice-btn").forEach((btn) => {
-      btn.disabled = true;
-      const c = btn.dataset.choice;
-      if (c === q.answer) btn.classList.add("correct");
-      else if (c === choice && !isCorrect) btn.classList.add("wrong");
-    });
+    highlightAnsweredState(q, choice, isCorrect);
     document.querySelectorAll(".conf-btn").forEach((b) => (b.disabled = true));
 
     const banner = $("resultBanner");
@@ -918,6 +1304,7 @@
 
   function buildBrowserSystemPrompt(q, userChoice) {
     const refs = (q.appearances || []).map((a) => `${a.sessionLabel || a.era} 問${a.questionNo}`).join(", ");
+    const figNote = (q.figures && q.figures.length > 0) || q.choiceFigures ? "（※この問題には図・グラフが含まれています）\n" : "";
     return [
       "あなたはIPA プロジェクトマネージャ試験（午前II / 科目A-2）の専門講師です。",
       "2027年本試験に向けて、簡潔で論理的かつ分かりやすい日本語で回答してください。",
@@ -929,8 +1316,8 @@
       `【IPA公式正解】${q.answer}`,
       `【ユーザーの解答】${userChoice || "未解答"}`,
       "",
-      "【問題文（OCR抽出テキスト・一部誤認識の可能性あり）】",
-      q.questionText || "(テキストなし)",
+      "【問題文・選択肢（構造化テキスト）】",
+      figNote + (q.questionText || "(テキストなし)"),
     ].join("\n");
   }
 
@@ -1183,8 +1570,8 @@
           </div>
 
           <div class="weak-detail hidden">
-            <div class="q-image-wrap" style="margin-top:10px;">
-              <img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" loading="lazy" />
+            <div style="margin-top:10px;">
+              ${buildReadOnlyQuestionHtml(q)}
             </div>
             <div class="explanation-body" style="margin:10px 0;">${escapeHtml(aiCached || q.explanation)}</div>
           </div>
@@ -1254,8 +1641,37 @@
       lines.push(`- **学習記録**: 解答 ${rec.attempts}回 / 正解 ${rec.correct}回 / **ミス ${rec.wrong}回**${rec.wrongChoices.length ? `（過去の誤答: ${rec.wrongChoices.join(", ")}）` : ""}`);
       lines.push(`- **IPA公式正解**: **${q.answer}**`, "");
 
-      if (incImg) lines.push(`![${q.title}](${q.imagePath})`, "");
-      if (incText && q.questionText) lines.push("### 問題文（OCR抽出テキスト）", "", "```text", q.questionText, "```", "");
+      if (incText) {
+        lines.push("### 問題", "");
+        if (q.stem) lines.push(q.stem, "");
+        else if (q.questionText) lines.push(q.questionText, "");
+
+        if (incImg && Array.isArray(q.figures) && q.figures.length > 0) {
+          q.figures.forEach((fig, fi) => lines.push(`![${q.title} 図${fi + 1}](${fig.path})`, ""));
+        }
+        if (Array.isArray(q.tables) && q.tables.length > 0) {
+          q.tables.forEach((tbl) => {
+            const mdTbl = htmlTableToMarkdown(tbl.html);
+            if (mdTbl) lines.push(mdTbl, "");
+          });
+        }
+        if (q.choiceLayout === "table" && q.choiceTableHtml) {
+          const mdChoiceTbl = htmlTableToMarkdown(q.choiceTableHtml);
+          if (mdChoiceTbl) lines.push(mdChoiceTbl, "");
+        } else if (q.choiceLayout === "figure_grid" && q.choiceFigures) {
+          CHOICES_ORDER.forEach((c) => {
+            const fig = q.choiceFigures[c];
+            lines.push(incImg && fig ? `- **${c}**: ![選択肢${c}](${fig.path})` : `- **${c}**: [図${c}]`);
+          });
+          lines.push("");
+        } else if (q.choices) {
+          CHOICES_ORDER.forEach((c) => lines.push(`- **${c}**: ${(q.choices[c] || "").replace(/\n/g, " ")}`));
+          lines.push("");
+        }
+      }
+      if (incImg && (!incText || (!(q.figures && q.figures.length) && !q.choiceFigures))) {
+        lines.push(`[原本問題画像](${q.imagePath})`, "");
+      }
       if (incExp) {
         const exp = state.aiExplainCache[q.id] || q.explanation;
         if (exp) lines.push(state.aiExplainCache[q.id] ? "### AI詳細解説" : "### 解答ガイド", "", exp, "");
@@ -1353,7 +1769,7 @@
         <button class="btn btn-sm btn-primary" id="btnPracticeSingleFromModal">この1問を演習</button>
       </div>
       <div class="q-citation-strip">${escapeHtml(q.citation || "")}</div>
-      <div class="q-image-wrap"><img src="${escapeHtml(assetUrl(q.imagePath))}" alt="${escapeHtml(q.title)}" /></div>
+      ${buildReadOnlyQuestionHtml(q)}
       <h4 style="margin:14px 0 6px;">${aiCached ? "AI詳細解説" : "解答ガイド"}</h4>
       <div class="explanation-body">${escapeHtml(aiCached || q.explanation)}</div>
       ${rec.memo ? `<h4 style="margin:14px 0 6px;">自分用メモ</h4><p>${escapeHtml(rec.memo)}</p>` : ""}
@@ -1445,7 +1861,7 @@
         document.querySelectorAll(".conf-btn").forEach((b) => b.classList.toggle("active", b === btn));
       });
     });
-    document.querySelectorAll(".choice-btn").forEach((btn) => btn.addEventListener("click", () => submitAnswer(btn.dataset.choice)));
+    // Choice buttons are dynamically rendered & bound inside renderQuestionMediaAndChoices()
 
     $("btnNextQuestion").addEventListener("click", nextQuestionOrFinish);
     $("btnPauseTimer").addEventListener("click", () => {
@@ -1473,13 +1889,14 @@
 
     $("btnToggleInvert").addEventListener("click", () => {
       state.forceLightImage = !state.forceLightImage;
-      $("qImageWrap").classList.toggle("force-light", state.forceLightImage);
-      $("btnToggleInvert").textContent = state.forceLightImage ? "ダーク反転に戻す" : "原本白背景";
+      applyForceLightClass();
     });
-    $("btnToggleOcrText").addEventListener("click", () => {
-      state.showOcrText = !state.showOcrText;
-      $("qOcrText").classList.toggle("hidden", !state.showOcrText);
-      $("btnToggleOcrText").textContent = state.showOcrText ? "抽出テキストを隠す" : "抽出テキスト表示";
+    $("btnToggleOrigImage").addEventListener("click", () => {
+      if (!state.session) return;
+      const q = state.session.queue[state.session.index];
+      if (!hasStructuredContent(q)) return;
+      state.showOriginalImage = !state.showOriginalImage;
+      renderQuestionMediaAndChoices(q);
     });
 
     let memoTimer = null;

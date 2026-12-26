@@ -263,16 +263,16 @@
             <div class="q-media-toolbar">
               <span class="muted-text" id="qIdLabel">ID</span>
               <div class="q-media-actions">
-                <button class="btn btn-xs btn-ghost" id="btnToggleInvert" title="ダークモード時の白背景切替">原本白背景</button>
-                <button class="btn btn-xs btn-ghost" id="btnToggleOcrText">抽出テキスト表示</button>
+                <button class="btn btn-xs btn-ghost" id="btnToggleInvert" title="ダークモード時の図・画像の白背景切替">原本白背景</button>
+                <button class="btn btn-xs btn-outline" id="btnToggleOrigImage" title="構造化表示と原本PDF画像を切り替え">📄 原本画像で表示</button>
               </div>
             </div>
 
-            <div class="q-image-wrap" id="qImageWrap">
+            <div class="q-structured-body" id="qStructuredBody"></div>
+
+            <div class="q-image-wrap hidden" id="qImageWrap">
               <img id="qImage" alt="IPA過去問題画像" />
             </div>
-
-            <pre class="q-ocr-text hidden" id="qOcrText"></pre>
 
             <!-- Confidence Selector -->
             <div class="confidence-bar" id="confidenceBar">
@@ -443,10 +443,10 @@
 
           <div class="md-options-bar">
             <span class="md-opt-title">Markdown出力内容:</span>
-            <label class="checkbox-row compact"><input type="checkbox" id="mdIncText" checked /><span>問題テキスト（OCR）</span></label>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncText" checked /><span>問題テキスト・表・選択肢</span></label>
             <label class="checkbox-row compact"><input type="checkbox" id="mdIncExplanation" checked /><span>解答ガイド・AI解説</span></label>
             <label class="checkbox-row compact"><input type="checkbox" id="mdIncMemo" checked /><span>自分用メモ</span></label>
-            <label class="checkbox-row compact"><input type="checkbox" id="mdIncImage" checked /><span>画像相対パス</span></label>
+            <label class="checkbox-row compact"><input type="checkbox" id="mdIncImage" checked /><span>図・画像相対パス</span></label>
           </div>
         </div>
 

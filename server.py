@@ -38,6 +38,7 @@ def load_dotenv():
 
 def build_system_prompt(question: dict, user_answer: str) -> str:
     refs = ", ".join(f"{a.get('sessionLabel', a.get('era', ''))} 問{a.get('questionNo', '')}" for a in question.get("appearances", []))
+    fig_note = "（※この問題には図・グラフが含まれています）\n" if (question.get("figures") or question.get("choiceFigures")) else ""
     return (
         "あなたはIPA プロジェクトマネージャ試験（午前II / 科目A-2）の専門講師です。\n"
         "受験者が理解を深め、2027年本試験で確実に得点できるように、簡潔で論理的かつ分かりやすい日本語で回答してください。\n"
@@ -51,7 +52,7 @@ def build_system_prompt(question: dict, user_answer: str) -> str:
         f"- 2027年出題予測ランク: {question.get('predictionRank', '-')}\n"
         f"- IPA公式正解: {question.get('answer', '')}\n"
         f"- ユーザーの解答: {user_answer or '未解答'}\n\n"
-        f"【問題文（OCR抽出テキスト・一部誤認識の可能性あり）】\n{question.get('questionText', '(テキストなし)')}\n"
+        f"【問題文・選択肢（構造化テキスト）】\n{fig_note}{question.get('questionText', '(テキストなし)')}\n"
     )
 
 
