@@ -71,22 +71,75 @@
     "claude-3-5-haiku-latest": "claude-sonnet-5-6",
   };
 
+  function rawHasCustomAi(parsed) {
+    return Boolean(
+      parsed &&
+      (parsed.provider !== "gemini" ||
+        (parsed.model && parsed.model !== "gemini-helium" && parsed.model !== "gemini-2.5-flash") ||
+        parsed.apiKey ||
+        (parsed.baseUrl && parsed.baseUrl !== "http://localhost:11434/v1"))
+    );
+  }
+
+  function normalizeAiSettings(parsed) {
+    const base = {
+      provider: "gemini",
+      model: "gemini-helium",
+      apiKey: "",
+      baseUrl: "http://localhost:11434/v1",
+      modelsByProvider: {},
+      baseUrlsByProvider: {},
+      apiKeysByProvider: {},
+      updatedAt: 0,
+    };
+    if (!parsed || typeof parsed !== "object") return base;
+    const p = parsed.provider || "gemini";
+    let m = parsed.model || "";
+    if (LEGACY_MODEL_MIGRATION[m]) m = LEGACY_MODEL_MIGRATION[m];
+
+    const modelsMap = { ...(parsed.modelsByProvider || {}) };
+    for (const k of Object.keys(modelsMap)) {
+      if (LEGACY_MODEL_MIGRATION[modelsMap[k]]) modelsMap[k] = LEGACY_MODEL_MIGRATION[modelsMap[k]];
+    }
+    if (m && !modelsMap[p]) modelsMap[p] = m;
+
+    const urlsMap = { ...(parsed.baseUrlsByProvider || {}) };
+    if (parsed.baseUrl && !urlsMap[p]) urlsMap[p] = parsed.baseUrl;
+
+    const keysMap = { ...(parsed.apiKeysByProvider || {}) };
+    if (parsed.apiKey && !keysMap[p]) keysMap[p] = parsed.apiKey;
+
+    return {
+      provider: p,
+      model: modelsMap[p] || m || "gemini-helium",
+      apiKey: keysMap[p] ?? parsed.apiKey ?? "",
+      baseUrl: urlsMap[p] || parsed.baseUrl || "http://localhost:11434/v1",
+      modelsByProvider: modelsMap,
+      baseUrlsByProvider: urlsMap,
+      apiKeysByProvider: keysMap,
+      updatedAt: Number(parsed.updatedAt) || (rawHasCustomAi(parsed) ? 1 : 0),
+    };
+  }
+
   function loadAiSettings() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.AI);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && LEGACY_MODEL_MIGRATION[parsed.model]) {
-          parsed.model = LEGACY_MODEL_MIGRATION[parsed.model];
-        }
-        return parsed;
-      }
+      if (raw) return normalizeAiSettings(JSON.parse(raw));
     } catch {}
-    return { provider: "gemini", model: "gemini-helium", apiKey: "", baseUrl: "http://localhost:11434/v1" };
+    return normalizeAiSettings(null);
   }
 
-  function saveAiSettings() {
-    localStorage.setItem(STORAGE_KEYS.AI, JSON.stringify(state.aiSettings));
+  function saveAiSettings(syncServer = true) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.AI, JSON.stringify(state.aiSettings));
+    } catch {}
+    if (syncServer && state.isLocalServer) {
+      fetch("./api/ai-settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state.aiSettings),
+      }).catch(() => {});
+    }
   }
 
   function loadAiExplainCache() {
@@ -281,12 +334,13 @@
           }
         }
       }
-      if (s.startsWith("\\text", i)) {
-        let p = i + 5;
+      const textCmd = s.slice(i).match(/^\\(text|mathrm|mathbf)\b/);
+      if (textCmd) {
+        let p = i + textCmd[0].length;
         while (p < s.length && /\s/.test(s[p])) p++;
         const arg = extractBraceArg(s, p);
         if (arg) {
-          out += escapeHtml(arg.content);
+          out += latexToHtml(arg.content);
           i = arg.nextIdx;
           continue;
         }
@@ -350,6 +404,183 @@
     }
     if (last < raw.length) html += escapeHtml(raw.slice(last)).replace(/\n/g, "<br>");
     return html;
+  }
+
+  function renderInlineMarkdownAndMath(text) {
+    const raw = String(text ?? "");
+    if (!raw) return "";
+    const tokenRe = /(`[^`\n]+`|\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$[^$\n]+?\$)/g;
+    let last = 0;
+    let out = "";
+    let m;
+
+    function formatPlainSpan(seg) {
+      let s = escapeHtml(seg);
+      s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      s = s.replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+      s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/__(.+?)__/g, "<strong>$1</strong>");
+      s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+      s = s.replace(/~~(.+?)~~/g, "<del>$1</del>");
+      return s;
+    }
+
+    while ((m = tokenRe.exec(raw)) !== null) {
+      if (m.index > last) out += formatPlainSpan(raw.slice(last, m.index));
+      const tok = m[0];
+      if (tok.startsWith("`")) out += `<code class="ai-inline-code">${escapeHtml(tok.slice(1, -1))}</code>`;
+      else if (tok.startsWith("$$") || tok.startsWith("\\[")) out += `<span class="math-expr">${latexToHtml(tok.slice(2, -2))}</span>`;
+      else if (tok.startsWith("\\(")) out += `<span class="math-expr">${latexToHtml(tok.slice(2, -2))}</span>`;
+      else out += `<span class="math-expr">${latexToHtml(tok.slice(1, -1))}</span>`;
+      last = tokenRe.lastIndex;
+    }
+    if (last < raw.length) out += formatPlainSpan(raw.slice(last));
+    return out;
+  }
+
+  function renderAiMarkdownHtml(mdText) {
+    const src = String(mdText ?? "").replace(/\r\n/g, "\n");
+    if (!src.trim()) return "";
+    const lines = src.split("\n");
+    const blocks = [];
+    let i = 0;
+
+    function splitMdTableRow(line) {
+      let s = line.trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|")) s = s.slice(0, -1);
+      return s.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim());
+    }
+    const isTableSep = (ln) => /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*)?\|?\s*$/.test(ln || "");
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) { i++; continue; }
+
+      const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+      if (fenceMatch) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) { codeLines.push(lines[i]); i++; }
+        if (i < lines.length) i++;
+        blocks.push(`<pre class="ai-code-block"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+
+      if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+        const closeTok = trimmed.startsWith("$$") ? "$$" : "\\]";
+        if (trimmed.length > 4 && trimmed.endsWith(closeTok)) {
+          blocks.push(`<div class="math-block"><span class="math-expr">${latexToHtml(trimmed.slice(2, -2))}</span></div>`);
+          i++;
+          continue;
+        }
+        const mathLines = [trimmed.slice(2)];
+        i++;
+        while (i < lines.length) {
+          const cur = lines[i];
+          const cIdx = cur.indexOf(closeTok);
+          if (cIdx !== -1) { mathLines.push(cur.slice(0, cIdx)); i++; break; }
+          mathLines.push(cur);
+          i++;
+        }
+        blocks.push(`<div class="math-block"><span class="math-expr">${latexToHtml(mathLines.join(" "))}</span></div>`);
+        continue;
+      }
+
+      const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+      if (hMatch) {
+        const level = hMatch[1].length;
+        const cls = level <= 3 ? "ai-md-h" : "ai-md-h5";
+        const tag = level <= 3 ? "h4" : "h5";
+        blocks.push(`<${tag} class="${cls}">${renderInlineMarkdownAndMath(hMatch[2].trim())}</${tag}>`);
+        i++;
+        continue;
+      }
+
+      if (/^(?:---+|___+|\*\*\*+)$/.test(trimmed)) {
+        blocks.push('<hr class="ai-md-hr">');
+        i++;
+        continue;
+      }
+
+      if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitMdTableRow(lines[i]);
+        const aligns = splitMdTableRow(lines[i + 1]).map((c) => {
+          if (c.startsWith(":") && c.endsWith(":")) return ' style="text-align:center"';
+          if (c.endsWith(":")) return ' style="text-align:right"';
+          return "";
+        });
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+          bodyRows.push(splitMdTableRow(lines[i]));
+          i++;
+        }
+        const thead = `<thead><tr>${headers.map((h, ci) => `<th${aligns[ci] || ""}>${renderInlineMarkdownAndMath(h)}</th>`).join("")}</tr></thead>`;
+        const tbody = bodyRows.length
+          ? `<tbody>${bodyRows.map((r) => `<tr>${headers.map((_, ci) => `<td${aligns[ci] || ""}>${renderInlineMarkdownAndMath(r[ci] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>`
+          : "";
+        blocks.push(`<div class="q-table-wrap ai-md-table-wrap"><table>${thead}${tbody}</table></div>`);
+        continue;
+      }
+
+      if (/^>\s?/.test(trimmed)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        blocks.push(`<blockquote class="ai-md-quote">${qLines.map(renderInlineMarkdownAndMath).join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      const ulMatch = line.match(/^(\s*)(?:[-*+]|・)\s+(.+)$/);
+      const olMatch = !ulMatch ? line.match(/^(\s*)(\d+)[.)．]\s+(.+)$/) : null;
+      if (ulMatch || olMatch) {
+        const listTag = ulMatch ? "ul" : "ol";
+        const items = [];
+        while (i < lines.length) {
+          const cur = lines[i];
+          const uM = cur.match(/^(\s*)(?:[-*+]|・)\s+(.+)$/);
+          const oM = !uM ? cur.match(/^(\s*)(\d+)[.)．]\s+(.+)$/) : null;
+          if ((listTag === "ul" && uM) || (listTag === "ol" && oM)) {
+            const indent = (uM ? uM[1] : oM[1]).length;
+            const body = uM ? uM[2] : oM[3];
+            if (indent >= 2 && items.length > 0) items[items.length - 1].subs.push(renderInlineMarkdownAndMath(body));
+            else items.push({ html: renderInlineMarkdownAndMath(body), subs: [] });
+            i++;
+          } else if (uM || oM) {
+            break;
+          } else if (/^\s{2,}\S/.test(cur) && items.length > 0) {
+            items[items.length - 1].html += "<br>" + renderInlineMarkdownAndMath(cur.trim());
+            i++;
+          } else {
+            break;
+          }
+        }
+        const liHtml = items.map((it) => `<li>${it.html}${it.subs.length ? `<ul>${it.subs.map((s) => `<li>${s}</li>`).join("")}</ul>` : ""}</li>`).join("");
+        blocks.push(`<${listTag} class="ai-md-list">${liHtml}</${listTag}>`);
+        continue;
+      }
+
+      const pLines = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        const t = cur.trim();
+        if (
+          !t || /^```/.test(t) || t.startsWith("$$") || t.startsWith("\\[") ||
+          /^#{1,6}\s+/.test(t) || /^(?:---+|___+|\*\*\*+)$/.test(t) || /^>\s?/.test(t) ||
+          /^\s*(?:[-*+]|・)\s+/.test(cur) || /^\s*\d+[.)．]\s+/.test(cur) ||
+          (t.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+        ) break;
+        pLines.push(renderInlineMarkdownAndMath(t));
+        i++;
+      }
+      if (pLines.length) blocks.push(`<p class="ai-md-p">${pLines.join("<br>")}</p>`);
+      else i++;
+    }
+    return `<div class="ai-md-root">${blocks.join("")}</div>`;
   }
 
   function renderStemParagraphsHtml(text) {
@@ -486,6 +717,15 @@
           if (cfg && cfg.mode === "local-server") {
             state.isLocalServer = true;
             state.serverConfig = cfg;
+            if (cfg.savedAiSettings) {
+              const srvAi = normalizeAiSettings(cfg.savedAiSettings);
+              if ((srvAi.updatedAt || 0) > (state.aiSettings.updatedAt || 0)) {
+                state.aiSettings = srvAi;
+                saveAiSettings(false);
+              }
+            } else if ((state.aiSettings.updatedAt || 0) > 0) {
+              saveAiSettings(true);
+            }
           }
         }
       }
@@ -1188,12 +1428,15 @@
   function renderCachedAiExplanation(qId) {
     const cached = state.aiExplainCache[qId];
     const box = $("aiExplainBox");
+    const bodyEl = $("aiExplainBody");
     if (cached) {
-      $("aiExplainBody").textContent = cached;
+      bodyEl.classList.add("ai-md-rendered");
+      bodyEl.innerHTML = renderAiMarkdownHtml(cached);
       box.classList.remove("hidden");
     } else {
       box.classList.add("hidden");
-      $("aiExplainBody").textContent = "";
+      bodyEl.classList.remove("ai-md-rendered");
+      bodyEl.innerHTML = "";
     }
   }
 
@@ -1286,11 +1529,15 @@
 
   function updateAiStatusPill() {
     const pill = $("aiStatusPill");
-    const p = state.aiSettings.provider.toUpperCase();
+    const pKey = state.aiSettings.provider || "gemini";
+    const p = pKey.toUpperCase();
+    const activeModel = (state.aiSettings.model || "").trim() || state.serverConfig.defaultModels[pKey] || "";
+    pill.title = "クリックしてAIプロバイダ・モデル設定を開く";
     if (canCallAiLive()) {
-      pill.textContent = state.isLocalServer ? `${p} 接続可 (ローカル)` : `${p} 接続可 (ブラウザ直接)`;
+      const modeTag = state.isLocalServer ? "ローカル" : "ブラウザ直接";
+      pill.textContent = activeModel ? `${p} · ${activeModel} (${modeTag})` : `${p} 接続可 (${modeTag})`;
       pill.classList.add("ready");
-    } else if (!state.isLocalServer && state.aiSettings.provider !== "gemini") {
+    } else if (!state.isLocalServer && pKey !== "gemini") {
       pill.textContent = "静的サイトではGeminiのみ直接接続可";
       pill.classList.remove("ready");
     } else {
@@ -1434,7 +1681,8 @@
     btn.disabled = true;
     regen.disabled = true;
     $("aiExplainBox").classList.remove("hidden");
-    $("aiExplainBody").textContent = "AIが全選択肢の詳細解説を作成しています...";
+    $("aiExplainBody").classList.add("ai-md-rendered");
+    $("aiExplainBody").innerHTML = renderAiMarkdownHtml("AIが全選択肢の詳細解説を作成しています...");
 
     try {
       const lastRes = sess.results[sess.results.length - 1];
@@ -1448,14 +1696,14 @@
         q,
         lastRes?.choice || "",
         [{ role: "user", content: prompt }],
-        (partial) => { $("aiExplainBody").textContent = partial; }
+        (partial) => { $("aiExplainBody").innerHTML = renderAiMarkdownHtml(partial); }
       );
       state.aiExplainCache[q.id] = reply;
       saveAiExplainCache();
-      $("aiExplainBody").textContent = reply;
+      $("aiExplainBody").innerHTML = renderAiMarkdownHtml(reply);
       showToast("AI詳細解説を生成・保存しました！");
     } catch (err) {
-      $("aiExplainBody").textContent = `⚠️ 生成エラー: ${err.message}`;
+      $("aiExplainBody").innerHTML = renderAiMarkdownHtml(`⚠️ 生成エラー: ${err.message}`);
     } finally {
       btn.disabled = false;
       regen.disabled = false;
@@ -1465,12 +1713,12 @@
   function resetAiChatForQuestion(q, userChoice, isCorrect) {
     state.aiConversation = [];
     const intro = isCorrect
-      ? `正解お見事です！「${q.title}」について深掘りしたい点や、他の選択肢の違いがあれば聞いてください。`
-      : `「${userChoice}」を選択されました（IPA公式正解は「${q.answer}」）。なぜ誤りだったか、全選択肢の違いや覚え方のコツなど何でも質問してください。`;
+      ? `正解お見事です！「**${q.title}**」について深掘りしたい点や、他の選択肢の違いがあれば聞いてください。`
+      : `「**${userChoice}**」を選択されました（IPA公式正解は「**${q.answer}**」）。なぜ誤りだったか、全選択肢の違いや覚え方のコツなど何でも質問してください。`;
     $("aiMessages").innerHTML = `
       <div class="ai-msg assistant">
         <div class="ai-msg-role">AI講師</div>
-        <div class="ai-msg-content">${escapeHtml(intro)}</div>
+        <div class="ai-msg-content">${renderAiMarkdownHtml(intro)}</div>
       </div>
     `;
     $("inpAiQuestion").value = "";
@@ -1481,7 +1729,8 @@
     const box = $("aiMessages");
     const div = document.createElement("div");
     div.className = `ai-msg ${role}`;
-    div.innerHTML = `<div class="ai-msg-role">${role === "user" ? "あなた" : "AI講師"}</div><div class="ai-msg-content">${escapeHtml(text)}</div>`;
+    const bodyHtml = role === "user" ? escapeHtml(text) : renderAiMarkdownHtml(text);
+    div.innerHTML = `<div class="ai-msg-role">${role === "user" ? "あなた" : "AI講師"}</div><div class="ai-msg-content">${bodyHtml}</div>`;
     box.appendChild(div);
     box.scrollTop = box.scrollHeight;
     return div;
@@ -1521,13 +1770,13 @@
     try {
       const contentEl = thinkingEl.querySelector(".ai-msg-content");
       const reply = await requestAiCompletion(q, userChoice, state.aiConversation, (partial) => {
-        contentEl.textContent = partial;
+        contentEl.innerHTML = renderAiMarkdownHtml(partial);
         $("aiMessages").scrollTop = $("aiMessages").scrollHeight;
       });
-      contentEl.textContent = reply;
+      contentEl.innerHTML = renderAiMarkdownHtml(reply);
       state.aiConversation.push({ role: "assistant", content: reply });
     } catch (err) {
-      thinkingEl.querySelector(".ai-msg-content").textContent = `⚠️ ${err.message}`;
+      thinkingEl.querySelector(".ai-msg-content").innerHTML = renderAiMarkdownHtml(`⚠️ ${err.message}`);
     } finally {
       state.aiBusy = false;
       $("btnAiSend").disabled = false;
@@ -1623,7 +1872,7 @@
             <div style="margin-top:10px;">
               ${buildReadOnlyQuestionHtml(q)}
             </div>
-            <div class="explanation-body" style="margin:10px 0;">${escapeHtml(aiCached || q.explanation)}</div>
+            <div class="explanation-body" style="margin:10px 0;">${aiCached ? renderAiMarkdownHtml(aiCached) : escapeHtml(q.explanation)}</div>
           </div>
 
           <div class="memo-section" style="margin-top:10px;padding-top:10px;">
@@ -1821,7 +2070,7 @@
       <div class="q-citation-strip">${escapeHtml(q.citation || "")}</div>
       ${buildReadOnlyQuestionHtml(q)}
       <h4 style="margin:14px 0 6px;">${aiCached ? "AI詳細解説" : "解答ガイド"}</h4>
-      <div class="explanation-body">${escapeHtml(aiCached || q.explanation)}</div>
+      <div class="explanation-body">${aiCached ? renderAiMarkdownHtml(aiCached) : escapeHtml(q.explanation)}</div>
       ${rec.memo ? `<h4 style="margin:14px 0 6px;">自分用メモ</h4><p>${escapeHtml(rec.memo)}</p>` : ""}
     `;
     $("previewModal").classList.remove("hidden");
@@ -1832,13 +2081,67 @@
   }
 
   // ================= Settings Modal =================
+  let modalEditingProvider = "gemini";
+
   function openSettingsModal() {
-    $("selAiProvider").value = state.aiSettings.provider || "gemini";
-    $("inpAiModel").value = state.aiSettings.model || state.serverConfig.defaultModels[state.aiSettings.provider] || "";
-    $("inpAiApiKey").value = state.aiSettings.apiKey || "";
-    $("inpAiBaseUrl").value = state.aiSettings.baseUrl || state.serverConfig.ollamaBaseUrl || "http://localhost:11434/v1";
+    const p = state.aiSettings.provider || "gemini";
+    modalEditingProvider = p;
+    $("selAiProvider").value = p;
+    $("inpAiModel").value =
+      (state.aiSettings.modelsByProvider && state.aiSettings.modelsByProvider[p]) ||
+      state.aiSettings.model ||
+      state.serverConfig.defaultModels[p] ||
+      "";
+    $("inpAiApiKey").value =
+      (state.aiSettings.apiKeysByProvider && state.aiSettings.apiKeysByProvider[p]) ??
+      state.aiSettings.apiKey ??
+      "";
+    $("inpAiBaseUrl").value =
+      (state.aiSettings.baseUrlsByProvider && state.aiSettings.baseUrlsByProvider[p]) ||
+      state.aiSettings.baseUrl ||
+      state.serverConfig.ollamaBaseUrl ||
+      "http://localhost:11434/v1";
     syncAiSettingsVisibility();
     $("settingsModal").classList.remove("hidden");
+  }
+
+  function persistCurrentModalAiSettings() {
+    const p = $("selAiProvider").value || "gemini";
+    const typedModel = ($("inpAiModel").value || "").trim();
+    const typedKey = ($("inpAiApiKey").value || "").trim();
+    const typedUrl = ($("inpAiBaseUrl").value || "").trim();
+
+    const modelsMap = { ...(state.aiSettings.modelsByProvider || {}) };
+    const urlsMap = { ...(state.aiSettings.baseUrlsByProvider || {}) };
+    const keysMap = { ...(state.aiSettings.apiKeysByProvider || {}) };
+
+    const effectiveModel = typedModel || state.serverConfig.defaultModels[p] || "";
+    const effectiveUrl = typedUrl || state.serverConfig.ollamaBaseUrl || "http://localhost:11434/v1";
+
+    modelsMap[p] = effectiveModel;
+    if (p === "ollama" || p === "openai") urlsMap[p] = effectiveUrl;
+    if (p !== "ollama") keysMap[p] = typedKey;
+
+    state.aiSettings = {
+      provider: p,
+      model: effectiveModel,
+      apiKey: p === "ollama" ? "" : typedKey,
+      baseUrl: effectiveUrl,
+      modelsByProvider: modelsMap,
+      baseUrlsByProvider: urlsMap,
+      apiKeysByProvider: keysMap,
+      updatedAt: Date.now(),
+    };
+    modalEditingProvider = p;
+    saveAiSettings(true);
+    updateAiStatusPill();
+  }
+
+  function closeSettingsModal() {
+    if (!$("settingsModal").classList.contains("hidden")) {
+      persistCurrentModalAiSettings();
+      $("settingsModal").classList.add("hidden");
+    }
   }
 
   const MODEL_SUGGESTIONS = {
@@ -2010,23 +2313,42 @@
     });
 
     $("btnSettings").addEventListener("click", openSettingsModal);
-    $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.add("hidden"));
-    $("settingsModal").addEventListener("click", (e) => { if (e.target === $("settingsModal")) $("settingsModal").classList.add("hidden"); });
+    $("aiStatusPill").addEventListener("click", openSettingsModal);
+    $("btnCloseSettings").addEventListener("click", closeSettingsModal);
+    $("settingsModal").addEventListener("click", (e) => { if (e.target === $("settingsModal")) closeSettingsModal(); });
     $("selAiProvider").addEventListener("change", () => {
-      $("inpAiModel").value = state.serverConfig.defaultModels[$("selAiProvider").value] || "";
+      const prevP = modalEditingProvider;
+      const nextP = $("selAiProvider").value;
+      const modelsMap = { ...(state.aiSettings.modelsByProvider || {}) };
+      const urlsMap = { ...(state.aiSettings.baseUrlsByProvider || {}) };
+      const keysMap = { ...(state.aiSettings.apiKeysByProvider || {}) };
+      const prevTypedModel = ($("inpAiModel").value || "").trim();
+      if (prevTypedModel) modelsMap[prevP] = prevTypedModel;
+      if (prevP === "ollama" || prevP === "openai") {
+        const prevUrl = ($("inpAiBaseUrl").value || "").trim();
+        if (prevUrl) urlsMap[prevP] = prevUrl;
+      }
+      if (prevP !== "ollama") keysMap[prevP] = ($("inpAiApiKey").value || "").trim();
+      state.aiSettings.modelsByProvider = modelsMap;
+      state.aiSettings.baseUrlsByProvider = urlsMap;
+      state.aiSettings.apiKeysByProvider = keysMap;
+
+      $("inpAiModel").value = modelsMap[nextP] || state.serverConfig.defaultModels[nextP] || "";
+      $("inpAiBaseUrl").value =
+        urlsMap[nextP] ||
+        (nextP === "openai" ? "https://api.openai.com/v1" : state.serverConfig.ollamaBaseUrl || "http://localhost:11434/v1");
+      $("inpAiApiKey").value = keysMap[nextP] ?? "";
       syncAiSettingsVisibility();
+      persistCurrentModalAiSettings();
+    });
+    ["inpAiModel", "inpAiApiKey", "inpAiBaseUrl"].forEach((id) => {
+      $(id).addEventListener("change", persistCurrentModalAiSettings);
+      $(id).addEventListener("input", persistCurrentModalAiSettings);
     });
     $("btnSaveAiSettings").addEventListener("click", () => {
-      const p = $("selAiProvider").value;
-      state.aiSettings = {
-        provider: p,
-        model: ($("inpAiModel").value || "").trim() || state.serverConfig.defaultModels[p] || "",
-        apiKey: ($("inpAiApiKey").value || "").trim(),
-        baseUrl: ($("inpAiBaseUrl").value || "").trim() || "http://localhost:11434/v1",
-      };
-      saveAiSettings();
-      updateAiStatusPill();
-      showToast("AI設定を保存しました！");
+      persistCurrentModalAiSettings();
+      $("settingsModal").classList.add("hidden");
+      showToast(`AI設定を保存しました（${state.aiSettings.provider.toUpperCase()} · ${state.aiSettings.model}）`);
     });
 
     $("inpLoadQuestionsJson").addEventListener("change", async (e) => {

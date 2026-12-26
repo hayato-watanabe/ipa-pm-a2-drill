@@ -20,6 +20,36 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ALLOWED_STATIC_FILES = {"index.html", "styles.css", "app.js"}
+LOCAL_AI_SETTINGS_PATH = ROOT / ".local_ai_settings.json"
+
+
+def load_saved_ai_settings() -> dict | None:
+    if not LOCAL_AI_SETTINGS_PATH.exists():
+        return None
+    try:
+        data = json.loads(LOCAL_AI_SETTINGS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_local_ai_settings(settings: dict) -> None:
+    allowed_keys = {
+        "provider",
+        "model",
+        "apiKey",
+        "baseUrl",
+        "modelsByProvider",
+        "baseUrlsByProvider",
+        "apiKeysByProvider",
+        "updatedAt",
+    }
+    clean = {k: v for k, v in settings.items() if k in allowed_keys}
+    LOCAL_AI_SETTINGS_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(LOCAL_AI_SETTINGS_PATH, 0o600)
+    except OSError:
+        pass
 
 
 def load_dotenv():
@@ -289,6 +319,7 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
                     "ollama": os.environ.get("OLLAMA_MODEL", "gemma3"),
                 },
                 "ollamaBaseUrl": os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+                "savedAiSettings": load_saved_ai_settings(),
             })
             return
 
@@ -314,7 +345,7 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/api/ai-chat":
+        if parsed.path not in ("/api/ai-chat", "/api/ai-settings"):
             self.send_error(404, "Not Found")
             return
 
@@ -323,6 +354,14 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception as e:
             self.send_json({"ok": False, "error": f"リクエストの解析に失敗しました: {e}"}, 400)
+            return
+
+        if parsed.path == "/api/ai-settings":
+            if not isinstance(body, dict):
+                self.send_json({"ok": False, "error": "不正な設定データです。"}, 400)
+                return
+            save_local_ai_settings(body)
+            self.send_json({"ok": True})
             return
 
         provider = (body.get("provider") or "gemini").lower()
