@@ -1318,7 +1318,7 @@
     ].join("\n");
   }
 
-  async function requestAiCompletion(q, userChoice, messages) {
+  async function requestAiCompletion(q, userChoice, messages, onProgress = null) {
     const p = state.aiSettings.provider;
     const apiKey = (state.aiSettings.apiKey || "").trim();
     const model = (state.aiSettings.model || "").trim() || state.serverConfig.defaultModels[p] || "gemini-helium";
@@ -1335,8 +1335,52 @@
           question: q,
           userAnswer: userChoice,
           messages,
+          stream: true,
         }),
       });
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (ctype.includes("text/event-stream") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let streamedText = "";
+        let finalReply = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split("\n\n");
+          buffer = events.pop() || "";
+
+          for (const evt of events) {
+            for (const rawLine of evt.split("\n")) {
+              const line = rawLine.trim();
+              if (!line.startsWith("data:")) continue;
+              let payload;
+              try {
+                payload = JSON.parse(line.slice(5).trim());
+              } catch {
+                continue;
+              }
+              if (payload.type === "thinking" && onProgress && !streamedText) {
+                onProgress(`🤔 思考中... (${payload.chars || 0}文字)`);
+              } else if (payload.type === "delta" && payload.text) {
+                streamedText += payload.text;
+                if (onProgress) onProgress(streamedText);
+              } else if (payload.type === "done") {
+                finalReply = payload.reply || streamedText;
+              } else if (payload.type === "error") {
+                throw new Error(payload.error || "AI APIエラー");
+              }
+            }
+          }
+        }
+        const completed = (finalReply ?? streamedText).trim();
+        if (!completed) throw new Error("AIから空の応答が返りました。");
+        return completed;
+      }
+
       const data = await res.json();
       if (!data.ok) throw new Error(data.error || "AI APIエラー");
       return data.reply;
@@ -1400,7 +1444,12 @@
         "2. 各選択肢（ア・イ・ウ・エ）の正誤ポイント整理",
         "3. 2027年本試験に向けた覚え方・重要キーワード",
       ].join("\n");
-      const reply = await requestAiCompletion(q, lastRes?.choice || "", [{ role: "user", content: prompt }]);
+      const reply = await requestAiCompletion(
+        q,
+        lastRes?.choice || "",
+        [{ role: "user", content: prompt }],
+        (partial) => { $("aiExplainBody").textContent = partial; }
+      );
       state.aiExplainCache[q.id] = reply;
       saveAiExplainCache();
       $("aiExplainBody").textContent = reply;
@@ -1470,8 +1519,12 @@
     $("btnAiSend").disabled = true;
     const thinkingEl = appendAiMessage("assistant", "考えています...");
     try {
-      const reply = await requestAiCompletion(q, userChoice, state.aiConversation);
-      thinkingEl.querySelector(".ai-msg-content").textContent = reply;
+      const contentEl = thinkingEl.querySelector(".ai-msg-content");
+      const reply = await requestAiCompletion(q, userChoice, state.aiConversation, (partial) => {
+        contentEl.textContent = partial;
+        $("aiMessages").scrollTop = $("aiMessages").scrollHeight;
+      });
+      contentEl.textContent = reply;
       state.aiConversation.push({ role: "assistant", content: reply });
     } catch (err) {
       thinkingEl.querySelector(".ai-msg-content").textContent = `⚠️ ${err.message}`;

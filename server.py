@@ -11,6 +11,7 @@ import http.server
 import json
 import mimetypes
 import os
+import re
 import socketserver
 import urllib.error
 import urllib.parse
@@ -56,6 +57,48 @@ def build_system_prompt(question: dict, user_answer: str) -> str:
     )
 
 
+def get_ai_timeout() -> int:
+    try:
+        return max(30, int(os.environ.get("AI_TIMEOUT_SEC", "300")))
+    except ValueError:
+        return 300
+
+
+def strip_think_blocks(text: str) -> str:
+    s = (text or "").strip()
+    if "<think>" not in s:
+        return s
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", s).strip()
+    return cleaned if cleaned else re.sub(r"</?think>", "", s).strip()
+
+
+def visible_without_think(raw_acc: str) -> tuple[str, bool, int]:
+    if "<think>" not in raw_acc:
+        return raw_acc, False, 0
+    think_chars = 0
+    out = []
+    pos = 0
+    in_think = False
+    while pos < len(raw_acc):
+        if not in_think:
+            idx = raw_acc.find("<think>", pos)
+            if idx == -1:
+                out.append(raw_acc[pos:])
+                break
+            out.append(raw_acc[pos:idx])
+            pos = idx + 7
+            in_think = True
+        else:
+            idx = raw_acc.find("</think>", pos)
+            if idx == -1:
+                think_chars += len(raw_acc) - pos
+                break
+            think_chars += idx - pos
+            pos = idx + 8
+            in_think = False
+    return "".join(out).lstrip("\n"), in_think, think_chars
+
+
 def call_gemini(api_key: str, model: str, system_prompt: str, messages: list) -> str:
     model = model or "gemini-helium"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
@@ -66,7 +109,7 @@ def call_gemini(api_key: str, model: str, system_prompt: str, messages: list) ->
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1600},
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 2048},
     }
     req = urllib.request.Request(
         url,
@@ -74,13 +117,13 @@ def call_gemini(api_key: str, model: str, system_prompt: str, messages: list) ->
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=get_ai_timeout()) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     candidates = data.get("candidates") or []
     if not candidates:
         raise RuntimeError(f"Geminiから応答が得られませんでした: {data}")
     parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(p.get("text", "") for p in parts).strip()
+    return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
 
 
 def call_openai_compat(api_key: str, model: str, base_url: str, system_prompt: str, messages: list) -> str:
@@ -98,16 +141,88 @@ def call_openai_compat(api_key: str, model: str, base_url: str, system_prompt: s
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=get_ai_timeout()) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"].strip()
+    msg = (data.get("choices") or [{}])[0].get("message") or {}
+    content = strip_think_blocks(msg.get("content") or "")
+    if not content:
+        content = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    return content
+
+
+def stream_openai_compat(api_key: str, model: str, base_url: str, system_prompt: str, messages: list, emit) -> str:
+    url = base_url.rstrip("/") + "/chat/completions"
+    chat_msgs = [{"role": "system", "content": system_prompt}]
+    for m in messages:
+        chat_msgs.append({"role": m.get("role", "user"), "content": m.get("content", "")})
+    payload = {"model": model, "messages": chat_msgs, "temperature": 0.4, "stream": True}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=get_ai_timeout()) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" not in ctype:
+            data = json.loads(resp.read().decode("utf-8"))
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            final_txt = strip_think_blocks(msg.get("content") or "") or (msg.get("reasoning_content") or "").strip()
+            emit({"type": "done", "reply": final_txt})
+            return final_txt
+
+        raw_content_acc = ""
+        reasoning_acc = ""
+        sent_visible_len = 0
+        last_think_report = 0
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or choices[0].get("message") or {}
+            r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            c_piece = delta.get("content") or ""
+
+            if r_piece:
+                reasoning_acc += r_piece
+            if c_piece:
+                raw_content_acc += c_piece
+
+            visible, in_think, inline_think_chars = visible_without_think(raw_content_acc)
+            total_think_chars = len(reasoning_acc) + inline_think_chars
+
+            if len(visible) > sent_visible_len:
+                new_delta = visible[sent_visible_len:]
+                sent_visible_len = len(visible)
+                emit({"type": "delta", "text": new_delta})
+            elif (r_piece or in_think) and sent_visible_len == 0 and total_think_chars - last_think_report >= 40:
+                last_think_report = total_think_chars
+                emit({"type": "thinking", "chars": total_think_chars})
+
+    final_reply = strip_think_blocks(raw_content_acc) or reasoning_acc.strip()
+    emit({"type": "done", "reply": final_reply})
+    return final_reply
 
 
 def call_anthropic(api_key: str, model: str, system_prompt: str, messages: list) -> str:
     model = model or "claude-sonnet-5-6"
     url = "https://api.anthropic.com/v1/messages"
     chat_msgs = [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages]
-    payload = {"model": model, "max_tokens": 1600, "system": system_prompt, "messages": chat_msgs}
+    payload = {"model": model, "max_tokens": 2048, "system": system_prompt, "messages": chat_msgs}
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -118,7 +233,7 @@ def call_anthropic(api_key: str, model: str, system_prompt: str, messages: list)
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=get_ai_timeout()) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     blocks = data.get("content", [])
     return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
@@ -235,7 +350,55 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
             }, 400)
             return
 
+        use_stream = bool(body.get("stream"))
+        if provider not in ("gemini", "openai", "anthropic", "ollama"):
+            self.send_json({"ok": False, "error": f"未対応のプロバイダです: {provider}"}, 400)
+            return
+
         system_prompt = build_system_prompt(question, user_answer)
+
+        if use_stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_sse(obj: dict):
+                self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                if provider == "openai":
+                    stream_openai_compat(api_key, model or "gpt-6-luna", base_url or "https://api.openai.com/v1", system_prompt, messages, emit_sse)
+                elif provider == "ollama":
+                    stream_openai_compat(api_key, model or "gemma3", base_url or "http://localhost:11434/v1", system_prompt, messages, emit_sse)
+                elif provider == "gemini":
+                    emit_sse({"type": "done", "reply": call_gemini(api_key, model or "gemini-helium", system_prompt, messages)})
+                elif provider == "anthropic":
+                    emit_sse({"type": "done", "reply": call_anthropic(api_key, model or "claude-sonnet-5-6", system_prompt, messages)})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                try:
+                    emit_sse({"type": "error", "error": f"APIエラー (HTTP {e.code}): {err_body}"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            except Exception as e:
+                try:
+                    emit_sse({"type": "error", "error": f"通信エラー: {e}"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+
         try:
             if provider == "gemini":
                 reply = call_gemini(api_key, model or "gemini-helium", system_prompt, messages)
@@ -245,9 +408,6 @@ class AppHandler(http.server.BaseHTTPRequestHandler):
                 reply = call_anthropic(api_key, model or "claude-sonnet-5-6", system_prompt, messages)
             elif provider == "ollama":
                 reply = call_openai_compat(api_key, model or "gemma3", base_url or "http://localhost:11434/v1", system_prompt, messages)
-            else:
-                self.send_json({"ok": False, "error": f"未対応のプロバイダです: {provider}"}, 400)
-                return
             self.send_json({"ok": True, "reply": reply})
         except urllib.error.HTTPError as e:
             err_body = ""
