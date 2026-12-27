@@ -42,8 +42,10 @@
   const CHOICES_ORDER = ["ア", "イ", "ウ", "エ"];
   const CHOICE_SHORTCUTS = { ア: "1 / A", イ: "2 / I", ウ: "3 / U", エ: "4 / E" };
 
+  const MAX_AI_CHAT_MSGS_PER_Q = 20;
+
   function defaultProgress() {
-    return { version: 1, records: {}, sessions: [] };
+    return { version: 1, records: {}, sessions: [], aiChats: {} };
   }
 
   function loadProgress() {
@@ -51,7 +53,12 @@
       const raw = localStorage.getItem(STORAGE_KEYS.PROGRESS);
       if (!raw) return defaultProgress();
       const parsed = JSON.parse(raw);
-      return { version: 1, records: parsed.records || {}, sessions: parsed.sessions || [] };
+      return {
+        version: 1,
+        records: parsed.records || {},
+        sessions: parsed.sessions || [],
+        aiChats: parsed.aiChats && typeof parsed.aiChats === "object" ? parsed.aiChats : {},
+      };
     } catch {
       return defaultProgress();
     }
@@ -61,8 +68,55 @@
     try {
       localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(state.progress));
     } catch (e) {
+      if (state.progress.aiChats && Object.keys(state.progress.aiChats).length > 10) {
+        const keys = Object.keys(state.progress.aiChats);
+        for (const k of keys.slice(0, Math.ceil(keys.length / 4))) {
+          delete state.progress.aiChats[k];
+        }
+        try {
+          localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(state.progress));
+          return;
+        } catch {}
+      }
       console.error("Failed to save progress:", e);
     }
+  }
+
+  function getAiChatHistory(qId) {
+    const chats = state.progress.aiChats || {};
+    const list = chats[qId];
+    return Array.isArray(list) ? list.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string") : [];
+  }
+
+  function saveAiChatHistory(qId, conv) {
+    if (!qId) return;
+    if (!state.progress.aiChats || typeof state.progress.aiChats !== "object") {
+      state.progress.aiChats = {};
+    }
+    const clean = (conv || [])
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && (m.content || "").trim())
+      .slice(-MAX_AI_CHAT_MSGS_PER_Q)
+      .map((m) => ({ role: m.role, content: m.content }));
+    if (clean.length === 0) delete state.progress.aiChats[qId];
+    else state.progress.aiChats[qId] = clean;
+    saveProgress();
+  }
+
+  function buildSavedAiChatDetailsHtml(qId) {
+    const hist = getAiChatHistory(qId);
+    if (hist.length === 0) return "";
+    const msgsHtml = hist
+      .map((m) => {
+        const bodyHtml = m.role === "user" ? escapeHtml(m.content) : renderAiMarkdownHtml(m.content);
+        return `<div class="ai-msg ${m.role}"><div class="ai-msg-role">${m.role === "user" ? "あなた" : "AI講師"}</div><div class="ai-msg-content">${bodyHtml}</div></div>`;
+      })
+      .join("");
+    return `
+      <details class="saved-ai-chat-details">
+        <summary>💬 保存済みのAI講師との質問履歴（${hist.length}件）</summary>
+        <div class="saved-ai-chat-list">${msgsHtml}</div>
+      </details>
+    `;
   }
 
   const LEGACY_MODEL_MIGRATION = {
@@ -1711,16 +1765,28 @@
   }
 
   function resetAiChatForQuestion(q, userChoice, isCorrect) {
-    state.aiConversation = [];
+    const saved = getAiChatHistory(q.id);
+    state.aiConversation = saved.map((m) => ({ role: m.role, content: m.content }));
     const intro = isCorrect
       ? `正解お見事です！「**${q.title}**」について深掘りしたい点や、他の選択肢の違いがあれば聞いてください。`
       : `「**${userChoice}**」を選択されました（IPA公式正解は「**${q.answer}**」）。なぜ誤りだったか、全選択肢の違いや覚え方のコツなど何でも質問してください。`;
-    $("aiMessages").innerHTML = `
+    const box = $("aiMessages");
+    box.innerHTML = `
       <div class="ai-msg assistant">
         <div class="ai-msg-role">AI講師</div>
         <div class="ai-msg-content">${renderAiMarkdownHtml(intro)}</div>
       </div>
     `;
+    if (saved.length > 0) {
+      const divider = document.createElement("div");
+      divider.className = "ai-history-divider";
+      divider.textContent = `保存済みの質問履歴（${saved.length}件）`;
+      box.appendChild(divider);
+      for (const m of saved) {
+        appendAiMessage(m.role, m.content);
+      }
+    }
+    $("btnClearAiChat").classList.toggle("hidden", saved.length === 0);
     $("inpAiQuestion").value = "";
     updateAiStatusPill();
   }
@@ -1751,6 +1817,7 @@
     $("inpAiQuestion").value = "";
 
     if (!canCallAiLive()) {
+      state.aiConversation.pop();
       const hint = [
         "【AI API未設定のためオフライン案内】",
         `・出典: ${q.citation || q.id}`,
@@ -1775,7 +1842,10 @@
       });
       contentEl.innerHTML = renderAiMarkdownHtml(reply);
       state.aiConversation.push({ role: "assistant", content: reply });
+      saveAiChatHistory(q.id, state.aiConversation);
+      $("btnClearAiChat").classList.remove("hidden");
     } catch (err) {
+      state.aiConversation.pop();
       thinkingEl.querySelector(".ai-msg-content").innerHTML = renderAiMarkdownHtml(`⚠️ ${err.message}`);
     } finally {
       state.aiBusy = false;
@@ -1873,6 +1943,7 @@
               ${buildReadOnlyQuestionHtml(q)}
             </div>
             <div class="explanation-body" style="margin:10px 0;">${aiCached ? renderAiMarkdownHtml(aiCached) : escapeHtml(q.explanation)}</div>
+            ${buildSavedAiChatDetailsHtml(q.id)}
           </div>
 
           <div class="memo-section" style="margin-top:10px;padding-top:10px;">
@@ -2071,6 +2142,7 @@
       ${buildReadOnlyQuestionHtml(q)}
       <h4 style="margin:14px 0 6px;">${aiCached ? "AI詳細解説" : "解答ガイド"}</h4>
       <div class="explanation-body">${aiCached ? renderAiMarkdownHtml(aiCached) : escapeHtml(q.explanation)}</div>
+      ${buildSavedAiChatDetailsHtml(q.id)}
       ${rec.memo ? `<h4 style="margin:14px 0 6px;">自分用メモ</h4><p>${escapeHtml(rec.memo)}</p>` : ""}
     `;
     $("previewModal").classList.remove("hidden");
@@ -2267,6 +2339,15 @@
     $("aiChatForm").addEventListener("submit", (e) => { e.preventDefault(); sendAiQuestion($("inpAiQuestion").value); });
     document.querySelectorAll("#aiQuickPrompts .chip-btn").forEach((btn) => btn.addEventListener("click", () => sendAiQuestion(btn.dataset.prompt)));
     $("btnCopyAiPrompt").addEventListener("click", copyExternalAiPrompt);
+    $("btnClearAiChat").addEventListener("click", () => {
+      const sess = state.session;
+      if (!sess || state.aiBusy) return;
+      const q = sess.queue[sess.index];
+      const lastRes = sess.results[sess.results.length - 1];
+      saveAiChatHistory(q.id, []);
+      resetAiChatForQuestion(q, lastRes ? lastRes.choice : "", lastRes ? lastRes.correct : false);
+      showToast("この問題のAI会話履歴をクリアしました。");
+    });
 
     $("btnNextSet").addEventListener("click", () => {
       if (state.session && state.session.originConfig) {
@@ -2379,7 +2460,12 @@
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed || typeof parsed.records !== "object") throw new Error("進捗JSON形式が不正です。");
-        state.progress = { version: 1, records: parsed.records, sessions: parsed.sessions || [] };
+        state.progress = {
+          version: 1,
+          records: parsed.records,
+          sessions: parsed.sessions || [],
+          aiChats: parsed.aiChats && typeof parsed.aiChats === "object" ? parsed.aiChats : {},
+        };
         saveProgress();
         renderDashboard();
         updateHeaderStats();
